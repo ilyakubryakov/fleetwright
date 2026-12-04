@@ -1,0 +1,35 @@
+# Fleetwright works with this file entirely commented out.
+# Paths accept ~. Relative paths are relative to the process working directory.
+# projects_root = "~/Projects"
+# vault_path = "~/Vault"
+# state_dir = "~/.local/state/fleetwright"     # Defaults to XDG_STATE_HOME when set.
+# employer_groups = ["company"]              # Skip these first-level folders in hygiene checks.
+# excluded_project_dirs = ["archive", "node_modules"]
+# extra_search_roots = { documents = "~/Documents/Notes" } # Name-to-directory map.
+# search_excludes = { vault = ["Private"], documents = ["Archive"] } # Relative paths.
+# default_agent = "claude"                    # agent --set updates this key.
+# smoke_suites = ["~/Projects/sample/evals/claude.toml"]
+# plan_scope_repos = { claude = ["~/Projects/sample"] }    # Optional scope-matching allowlist.
+#
+# [agents]                                   # When present, replaces the default launcher list.
+# claude = "claude"                          # Executable name or absolute path, no arguments.
+# codex = "codex"
+# agy = "agy"
+# opencode = "opencode"
+#
+# [embedding]                                # Omit for keyword-only search.
+# endpoint = "http://localhost:11434"          # Ollama server root or full /api/embed endpoint.
+# model = "qwen3-embedding:0.6b"
+# dims = 512
+# api = "ollama"                              # Or "openai" with a /v1 base or /embeddings URL.
+# key_env = "FLEET_EMBEDDING_KEY"              # Optional bearer token environment variable.
+# query_prefix = ""                          # Optional model-specific instruction for queries.
+#
+# [local_models.workbench]
+# endpoint = "http://localhost:8090/v1"        # Base or full /models URL.
+# key_env = "FLEET_MODEL_KEY"                  # Optional bearer token environment variable.
+#
+# [budget]
+# codex = true                               # Read signed-in Codex quota through its app-server.
+# command = ["my-quota-adapter", "--json"]     # Optional command returning timestamped quota windows.
+# max_age_seconds = 300                       # See docs/budgets.md for the JSON contract.
