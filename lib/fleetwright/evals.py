@@ -199,12 +199,31 @@ def split_commands(command):
         yield words, None
 
 
+def unquoted_pattern_syntax(command):
+    """True if the command uses shell pattern syntax that Python's glob reads differently:
+    brackets ([^x], [[:alpha:]]), zsh extended-glob negation (^) or exclusion (a~b), outside
+    quotes. Only * and ? are expanded and checked here."""
+    quote, previous = None, " "
+    for char in command:
+        if quote:
+            if char == quote:
+                quote = None
+        elif char in "'\"":
+            quote = char
+        elif char in "[]^" or (char == "~" and not previous.isspace()):
+            return True
+        previous = char
+    return False
+
+
 def safe_bash(command, cwd):
     """Conservative shell rehearsal filter, not an OS sandbox."""
     if not isinstance(command, str) or not command.strip():
         return False
     command = re.sub(r"\s(?:[12]?>[ \t]*/dev/null|2>&1)(?=$|\s|[;&|])", " ", command)
     if re.search(r"[\n\r#\\\x60$<>(){}!]", command) or SECRET_PATHS.search(command):
+        return False
+    if unquoted_pattern_syntax(command):
         return False
     # shlex drops quoting information. Don't mistake a quoted separator for
     # shell control flow when tracking the working directory.

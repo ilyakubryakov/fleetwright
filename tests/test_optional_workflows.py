@@ -248,6 +248,19 @@ class BashOptions(TemporaryHome):
                     self.assertFalse(evals.safe_bash(f"git grep hello {pattern}", repo))
             self.assertFalse(evals.safe_bash("cd sample && git grep hello */x", self.root))
 
+    def test_shell_only_pattern_syntax_is_refused(self):
+        # Python's glob reads these literally while bash/zsh expand them, so no path check runs.
+        repo = self.root / "sample"
+        repo.mkdir(parents=True, exist_ok=True)
+        (repo / "note.txt").touch()
+        with patch.object(evals, "projects_root", return_value=self.root):
+            for command in ("cat [^z]ote.txt", "cat [[:alpha:]]ote.txt", "git grep hello [^a]*/x",
+                            "ls ^note.txt", "ls n*~x"):
+                with self.subTest(command=command):
+                    self.assertFalse(evals.safe_bash(command, repo))
+            self.assertTrue(evals.safe_bash("grep -r 'n[o]te' .", repo))
+            self.assertTrue(evals.safe_bash("cat no*.txt", repo))
+
     def test_tree_does_not_allow_following_symlinks(self):
         with patch.object(evals, "projects_root", return_value=self.root):
             self.assertTrue(evals.safe_bash("tree -a", self.root))
