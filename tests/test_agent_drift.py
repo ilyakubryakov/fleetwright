@@ -1,0 +1,137 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parents[1] / "bin"
+
+
+class AgentDrift(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        config = self.root / "config.toml"
+        repo = self.root / "repo"
+        (repo / "bin").mkdir(parents=True)
+        (repo / "bin/real").write_text("")
+        text = ("# CLAUDE.md - x\nLast updated: 2025-01-01.\n## Tools\nUse `bin/real` and `bin/gone`.\n"
+                "See [the gone doc](./docs/gone.md) and [web](https://example.invalid/guide).\n@project-notes\n")
+        (repo / "CLAUDE.md").write_text(text)
+        (repo / "AGENTS.md").write_text(text.replace("CLAUDE.md", "AGENTS.md"))
+        memory = self.root / "projects/p/memory"
+        memory.mkdir(parents=True)
+        (memory / "MEMORY.md").write_text("- line\n" * 190)
+        self.env = {**os.environ, "FLEETWRIGHT_CONFIG": str(config), "AGENT_LEDGER_DB": str(self.root / "ledger.db"), "AGENT_DRIFT_REPOS": str(repo),
+                    "AGENT_DRIFT_MEMORY": str(self.root / "projects"),
+                    "AGENT_LEDGER_CLAUDE": str(self.root / "none/*.jsonl"), "AGENT_LEDGER_CODEX": str(self.root / "none/*.jsonl")}
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, str(BIN / "agent-drift"), *args], capture_output=True, text=True,
+                              env=self.env, stdin=subprocess.DEVNULL, timeout=15)
+
+    def test_default_discovery_failure_is_not_an_empty_scan(self):
+        home = self.root / 'home'
+        root = home / 'Projects'
+        root.mkdir(parents=True)
+        self.env.update(HOME=str(home), AGENT_DRIFT_MEMORY=str(home / 'memory'))
+        self.env.pop('AGENT_DRIFT_REPOS')
+        empty = self.run_tool('--gate')
+        self.assertEqual((empty.returncode, empty.stdout, empty.stderr), (1, '', ''))
+        root.rmdir()
+        root.touch()
+        for args in ((), ('--gate',)):
+            with self.subTest(args=args):
+                failed = self.run_tool(*args)
+                self.assertEqual(failed.returncode, 2)
+                self.assertIn(str(root), failed.stderr)
+                self.assertEqual(failed.stdout, '')
+
+    def test_discovers_two_level_projects_with_either_instruction_file(self):
+        projects = self.root / "home/Projects"
+        self.env["HOME"] = str(projects.parent)
+        override = self.env.pop("AGENT_DRIFT_REPOS")
+        Path(self.env["FLEETWRIGHT_CONFIG"]).write_text(
+            'employer_groups = ["company-one", "company-two"]\n'
+            'excluded_project_dirs = ["archive", "git_clone", "node_modules"]\n'
+            'vault_path = "~/Projects/SharedVault"\n')
+
+        for folder, name in (
+                ("labs/assistant", "CLAUDE.md"), ("personal/hobby", "AGENTS.md"),
+                ("company-two/client", "AGENTS.md"), ("creative/music", "CLAUDE.md"),
+                ("company-one/service", "CLAUDE.md"), ("new-group/new-agent", "AGENTS.md"),
+                ("archive/old", "AGENTS.md"), ("git_clone/clone", "AGENTS.md"),
+                ("SharedVault/note", "CLAUDE.md"), (".worktrees/snapshot", "AGENTS.md"),
+                ("personal/.hidden", "CLAUDE.md"), ("personal/node_modules", "CLAUDE.md"),
+                ("node_modules/vendor", "CLAUDE.md"), ("personal/plain/nested", "AGENTS.md")):
+            path = projects / folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# Project\nUse `bin/absent`.\n")
+        found = self.run_tool("--gate")
+        self.assertEqual(found.returncode, 0, found.stderr)
+        payload = json.loads(found.stdout.rsplit("#commit ", 1)[1])
+        self.assertEqual({repo for kind, repo, detail in payload if kind == "drift"},
+                         {"labs/assistant", "personal/hobby", "creative/music", "new-group/new-agent"})  # employer groups skipped
+        self.assertIn("personal/hobby", {repo for kind, repo, detail in payload})  # group/name outside labs
+        self.env["AGENT_DRIFT_REPOS"] = override
+        self.assertNotIn("bin/absent", self.run_tool("--gate").stdout)
+
+    def test_new_findings_once(self):
+        first = self.run_tool("--gate")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(self.run_tool("--gate").returncode, 0)  # not delivered yet: shown again
+        payload = first.stdout.rsplit("#commit ", 1)[1]
+        subprocess.run([sys.executable, str(BIN / "agent-drift"), "--commit"], input=payload, text=True, env=self.env,
+                       check=True, timeout=15)
+        self.assertIn("bin/gone", first.stdout)
+        self.assertNotIn("bin/real", first.stdout)
+        self.assertIn("docs/gone.md", first.stdout)
+        self.assertIn("project-notes", first.stdout)
+        self.assertNotIn("https", first.stdout)
+        self.assertEqual(first.stdout.split("#commit")[0].count("CLAUDE.md names bin/gone"), 1)
+        self.assertIn("2025-01-01", first.stdout)
+        self.assertIn("MEMORY.md is over 180 lines", first.stdout)
+        self.assertEqual(self.run_tool("--gate").returncode, 1)  # nothing new the second time
+        self.assertIn("bin/gone", self.run_tool("--report").stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can traverse a directory without search permission")
+    def test_inaccessible_project_is_not_an_empty_scan(self):
+        home = self.root / "home"
+        repo = home / "Projects/labs/blocked"
+        repo.mkdir(parents=True)
+        instruction = repo / "CLAUDE.md"
+        instruction.write_text("# Project\n")
+        self.env["HOME"] = str(home)
+        self.env.pop("AGENT_DRIFT_REPOS")
+        repo.chmod(0o600)
+        try:
+            for explicit in (False, True):
+                with self.subTest(explicit=explicit):
+                    if explicit:
+                        self.env["AGENT_DRIFT_REPOS"] = str(repo)
+                    failed = self.run_tool("--gate")
+                    self.assertEqual(failed.returncode, 2)
+                    self.assertIn(str(repo), failed.stderr)
+                    self.assertEqual(failed.stdout, "")
+        finally:
+            repo.chmod(0o700)
+
+    def test_eval_findings_close_when_the_scenario_passes(self):
+        ledger = [sys.executable, str(BIN / "agent-ledger")]
+        subprocess.run([*ledger, "eval", "record", "s", "x", "claude", "fail", "-"], input='{"problems": ["p"]}',
+                       text=True, env=self.env, check=True, timeout=15)
+        self.assertIn("scenario x fails", self.run_tool("--gate").stdout)
+        subprocess.run([*ledger, "eval", "record", "s", "x", "claude", "pass", "-"], input="{}", text=True, env=self.env,
+                       check=True, timeout=15)
+        self.run_tool()
+        self.assertNotIn("scenario x fails", self.run_tool("--report").stdout)
+        subprocess.run([*ledger, "eval", "record", "s", "x", "claude", "fail", "-"], input="{}", text=True, env=self.env,
+                       check=True, timeout=15)
+        self.assertIn("scenario x fails", self.run_tool("--gate").stdout)  # failing again is news again
+
+
+if __name__ == "__main__":
+    unittest.main()
