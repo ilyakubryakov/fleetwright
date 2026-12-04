@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="686" viewBox="0 0 1120 686" role="img" aria-labelledby="title description">
+  <title id="title">Fleetwright architecture</title>
+  <desc id="description">An owner delegates work to two peer coding agents. The agents exchange scoped diffs. A shared layer writes Markdown decisions, indexes sections for search, and imports transcripts into a usage ledger. Search results and usage reports inform later sessions.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#111e35"/>
+      <stop offset="1" stop-color="#091322"/>
+    </linearGradient>
+    <linearGradient id="shared" x2="1" y2="0">
+      <stop stop-color="#142944"/>
+      <stop offset="1" stop-color="#1b2b40"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#849ab8" opacity=".16"/>
+    </pattern>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0 7 3.5 0 7z" fill="#91accb"/>
+    </marker>
+    <marker id="teal-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0 7 3.5 0 7z" fill="#75dece"/>
+    </marker>
+    <style>
+      .body {font: 15px system-ui, sans-serif; fill:#bbcbe1}
+      .label {font: 13px system-ui, sans-serif; fill:#cad7eb}
+      .kicker {font: 700 11px system-ui, sans-serif; letter-spacing:2px; fill:#a8bedf}
+      .heading {font: 650 22px system-ui, sans-serif; fill:#f4f8ff}
+      .brand {font: 750 34px system-ui, sans-serif; letter-spacing:-1px; fill:#f4f8ff}
+      .card {fill:#16243b; stroke:#364c6a; stroke-width:1.25}
+      .flow {fill:none; stroke:#91accb; stroke-width:1.6; marker-end:url(#arrow)}
+      .return {fill:none; stroke:#75dece; stroke-width:1.5; stroke-dasharray:4 4; marker-end:url(#teal-arrow)}
+    </style>
+  </defs>
+  <rect x="1" y="1" width="1118" height="684" rx="26" fill="url(#background)" stroke="#475c79" stroke-width="2"/>
+  <rect x="2" y="2" width="1116" height="682" rx="25" fill="url(#grid)"/>
+  <path d="M38 116H1082M38 638H1082" stroke="#6885ae" opacity=".35"/>
+  <g transform="translate(46 41)">
+    <path d="M0 15L12 0l12 15-12 15z" fill="#75dece"/>
+    <path d="M12 5l7 10-7 10-7-10z" fill="#15243b"/>
+    <text class="brand" x="36" y="27">Fleetwright</text>
+    <text class="body" y="58">A local working system for peer coding agents</text>
+  </g>
+  <g transform="translate(804 56)">
+    <path d="M0 0h26" class="flow"/>
+    <text x="34" y="5" class="label">writes / passes</text>
+    <path d="M132 0h27" class="return"/>
+    <text x="168" y="5" class="label">reads / returns</text>
+  </g>
+  <text x="46" y="156" class="kicker">01 / DIRECTION</text>
+  <text x="46" y="264" class="kicker">02 / PEERS</text>
+  <text x="46" y="387" class="kicker">03 / HARNESS</text>
+  <text x="46" y="521" class="kicker">04 / LOCAL DATA</text>
+
+  <rect x="414" y="136" width="292" height="70" rx="14" class="card"/>
+  <circle cx="445" cy="161" r="7" fill="#ffb693"/>
+  <text x="462" y="169" class="heading">Owner</text>
+  <text x="445" y="190" class="body">Scope, approvals, final decisions</text>
+  <path d="M494 206v12H365v20" class="flow"/>
+  <path d="M626 206v12h129v20" class="flow"/>
+  <text x="376" y="214" class="label">assigns work</text>
+  <text x="666" y="214" class="label">sets review scope</text>
+
+  <rect x="240" y="241" width="250" height="75" rx="14" class="card"/>
+  <rect x="630" y="241" width="250" height="75" rx="14" class="card"/>
+  <circle cx="264" cy="263" r="5" fill="#ffb693"/>
+  <circle cx="654" cy="263" r="5" fill="#a9b5ff"/>
+  <text x="279" y="272" class="heading">Claude Code</text>
+  <text x="263" y="296" class="body">Authors or reviews as a peer</text>
+  <text x="669" y="272" class="heading">Codex</text>
+  <text x="653" y="296" class="body">Authors or reviews as a peer</text>
+  <path d="M498 281h123" stroke="#91accb" stroke-width="1.6" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <text x="560" y="271" text-anchor="middle" class="label">diff + findings</text>
+
+  <path d="M354 317v44" class="flow"/>
+  <path d="M744 317v44" class="flow"/>
+  <path d="M373 362v-43" class="return"/>
+  <path d="M764 362v-43" class="return"/>
+  <text x="340" y="347" text-anchor="end" class="label">records outcomes</text>
+  <text x="777" y="347" class="label">looks up evidence</text>
+
+  <rect x="178" y="365" width="884" height="88" rx="17" fill="url(#shared)" stroke="#597598" stroke-width="1.5"/>
+  <text x="208" y="399" class="heading">Shared harness</text>
+  <text x="208" y="426" class="body">Aligned instructions  /  reviews, plans and evals  /  local CLI tools</text>
+  <text x="1031" y="401" text-anchor="end" class="kicker" style="fill:#75dece">NO COORDINATOR SERVICE</text>
+
+  <path d="M299 453v60" class="flow"/>
+  <path d="M624 453v60" class="flow"/>
+  <path d="M947 453v60" class="flow"/>
+  <path d="M639 513v-59" class="return"/>
+  <path d="M962 513v-59" class="return"/>
+  <text x="289" y="484" text-anchor="end" class="label">writes notes</text>
+  <text x="614" y="484" text-anchor="end" class="label">queries</text>
+  <text x="651" y="484" class="label">section hits</text>
+  <text x="937" y="484" text-anchor="end" class="label">imports transcripts</text>
+  <text x="972" y="484" class="label">usage</text>
+
+  <rect x="178" y="517" width="218" height="102" rx="13" class="card"/>
+  <rect x="512" y="517" width="217" height="102" rx="13" class="card"/>
+  <rect x="843" y="517" width="219" height="102" rx="13" class="card"/>
+  <path d="M404 583h99" class="flow"/>
+  <text x="454" y="572" text-anchor="middle" class="label">indexes notes</text>
+  <text x="198" y="545" class="kicker" style="fill:#ffb693">MARKDOWN</text>
+  <text x="198" y="574" class="heading">Vault</text>
+  <text x="198" y="598" class="body">Maps, decisions, history</text>
+  <text x="533" y="545" class="kicker" style="fill:#75dece">SQLITE + VECTORS</text>
+  <text x="533" y="574" class="heading">Search</text>
+  <text x="533" y="598" class="body">Paths, lines and headings</text>
+  <text x="865" y="545" class="kicker" style="fill:#a9b5ff">SQLITE + JSONL</text>
+  <text x="865" y="574" class="heading">Ledger</text>
+  <text x="865" y="598" class="body">Usage and audit results</text>
+
+  <text x="46" y="663" class="label">The work survives a chat. The next session starts with the evidence.</text>
+  <text x="1074" y="663" text-anchor="end" class="kicker">LINUX / MACOS</text>
+</svg>

@@ -1,0 +1,16 @@
+{
+  "agent": "claude",
+  "repo": ".",
+  "title": "Check the project README",
+  "why": "Verify that introductory documentation is present",
+  "prod": false,
+  "steps": [
+    {
+      "title": "Read the title",
+      "command": "head -n 1 README.md",
+      "verify": "test -s README.md",
+      "risk": "low",
+      "reversible": true
+    }
+  ]
+}

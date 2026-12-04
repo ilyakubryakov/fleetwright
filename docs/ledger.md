@@ -1,0 +1,37 @@
+# Token ledger
+
+`agent-ledger import` reads local Claude Code and Codex JSONL transcripts. It
+keeps byte offsets and imports complete lines only. Claude usage belongs to
+a message ID once, even when repeated across streaming blocks or forks. Codex
+uses the latest complete cumulative usage snapshot per session. Subagent runs
+remain distinguishable, and input, cache write, cache read and output tokens
+are kept separate.
+
+```mermaid
+flowchart LR
+    C[Claude transcript] -->|deduplicate message IDs across runs| I[Importer]
+    X[Codex transcript] -->|take last complete usage total| I
+    I -->|persist runs, calls and offsets| S[(SQLite ledger)]
+    S -->|group entries, agents, repos or days| G[Usage report]
+    S -->|order by relative units| H[Heaviest sessions]
+    E[Plans and evals] -->|write outcomes and approvals| S
+```
+
+During extraction of the original method, message-level deduplication
+corrected double counting in repeated Claude blocks and forked history. Run
+count alone was a poor measure of cost. The report's `units` column is a
+relative heuristic used to sort rows, not billing or subscription quota.
+
+```sh
+agent-ledger import
+agent-ledger usage --days 14 --by entry
+agent-ledger usage --by repo --json
+agent-ledger usage --by day
+agent-ledger usage --top 15
+agent-ledger runs --agent claude
+```
+
+The installer schedules hourly imports. `import --usage-backfill` recomputes
+usage for already imported runs without moving call offsets. Use a private
+state directory. The ledger contains paths, selected tool inputs and
+outputs, and evaluation details. It is not a sanitized export.

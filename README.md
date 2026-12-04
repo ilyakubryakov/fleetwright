@@ -1,0 +1,74 @@
+# Fleetwright
+
+A local harness for people who work with more than one coding agent. Let Claude
+Code and Codex implement and review each other's work, look up the same
+decisions, and keep their tool histories in one ledger. Use Gemini,
+Antigravity, OpenCode or a local model where it fits. There is no orchestrator
+service or hosted memory to maintain.
+
+![Fleetwright architecture. The owner gives scoped work to peer agents. They write durable decisions to a Markdown vault, read focused search results, and consult a ledger built from local transcripts.](docs/diagrams/architecture.svg)
+
+## Why it is convenient
+
+- Start a fresh session without starting from scratch. Search for a heading,
+  read the relevant lines, then continue from the last recorded decision.
+- Get an independent review without rewriting the task for a new tool. Keep
+  one rule set and end the review loop after at most three passes.
+- See which sessions actually dominate usage. A long session can account for
+  more than hundreds of short runs, and a fork can repeat previously counted messages.
+- Detach from an agent and come back from another terminal. Its workspace and
+  process stay on a dedicated tmux server for the current machine boot.
+
+## Quickstart
+
+Install Python 3.11+ with SQLite FTS5, tmux, and at least one coding-agent CLI.
+On macOS, one option is `brew install python tmux`. On Linux, use the Python
+and tmux packages for your distribution. Keep the checkout where you want it
+to live, then run:
+
+```sh
+./install.sh --dry-run
+./install.sh
+export PATH="$HOME/.local/bin:$PATH"
+
+# Optional. Start with a new vault or set vault_path to your existing notes.
+# Existing files are left in place.
+mkdir -p "$HOME/Vault"
+cp -Rn templates/vault/. "$HOME/Vault/"
+
+fleet-search index
+fleet-search query 'project map' --no-save --source vault
+agent-ledger import
+agent-ledger usage --by entry
+agent-ledger usage --top 10
+agent --list
+```
+
+Open the same checkout in another terminal and run `agent` to reattach. Use
+`agent --set codex` to select a different default, and `agent --new` to start
+another session. Adapt the [instruction templates](templates/) to teach each
+agent the shared workflow. [Installation](docs/install.md) explains schedules
+and prefixes. [Configuration](docs/configuration.md) covers paths, optional
+embeddings and budget adapters.
+
+## Tools
+
+| Tool | What it does | Guide |
+| --- | --- | --- |
+| `agent` | Starts and reattaches to a project in tmux | [Sessions](docs/sessions.md) |
+| `fleet-search` | Indexes and ranks note sections locally | [Search and context](docs/search.md) |
+| `agent-ledger` | Imports transcripts and groups token usage | [Ledger](docs/ledger.md) |
+| `agent-budget` | Reports available subscription data and local model IDs | [Budgets and tiers](docs/budgets.md) |
+| `agent-docs-check` | Checks typography and instruction-file parity | [Instruction hygiene](docs/hygiene.md) |
+| `agent-drift` | Tracks stale instructions, missing paths, and regressions | [Instruction hygiene](docs/hygiene.md) |
+| `agent-plan` | Reviews and executes explicitly approved local commands | [Plans and evals](docs/plans-and-evals.md) |
+| `agent-evals` | Runs reference scenarios and judges attempted actions | [Plans and evals](docs/plans-and-evals.md) |
+| `agent-smoke` | Runs a short scenario set after agent CLI version changes | [Plans and evals](docs/plans-and-evals.md) |
+| `agent-review` | Runs one scoped cross-review cycle | [Peer agents](docs/peer-agents.md) |
+
+See [shared memory](docs/memory.md) for the note workflow and
+[gated scheduling](docs/gated-scheduling.md) for the model-free gate pattern.
+For platform and migration details, see [macOS](docs/macos.md),
+[FAQ](docs/faq.md), and [porting notes](docs/porting-notes.md).
+
+MIT licensed. The test suite is offline and requires no agent account.
