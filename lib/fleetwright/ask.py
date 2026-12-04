@@ -1,6 +1,7 @@
 """Record an owner decision and relay it once to the session that asked."""
 import argparse
 from contextlib import closing, contextmanager
+import fcntl
 import hashlib
 import hmac
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 import pwd
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -69,6 +71,33 @@ def locked():
         db.commit()
         with db:
             yield db
+
+
+@contextmanager
+def delivery_lock():
+    # Keep buffer cleanup and live deliveries from racing without blocking
+    # other ledger operations or a concurrent owner answer.
+    fd = os.open(ledger.DB.with_name("ask-delivery.lock"),
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("ask delivery lock must be a regular file without hard links")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+        else:
+            yield fd
+    finally:
+        os.close(fd)
+
+
+def delivery_command():
+    command = command_argv(options().get("idle_command", []), "ask.idle_command")
+    if not command:
+        print("agent-ask: automatic delivery disabled because ask.idle_command is not configured.", file=sys.stderr)
+    return command
 
 
 def forget(ask_id):
@@ -203,40 +232,59 @@ def answer(args):
         journal(db, args.id, "answered", "owner", args.channel)
         db.commit()
         forget(args.id)
-    result = deliver_one(args.id, owner_env())
+    idle_command = delivery_command()
+    with delivery_lock() as fd:
+        result = deliver_one(args.id, owner_env(), idle_command, fd) if fd is not None else "pending"
     print(DELIVERY_MESSAGES[result].format(id=args.id))
 
 
-def deliver_one(ask_id, env):
-    idle_command = command_argv(options().get("idle_command", []), "ask.idle_command")
+def deliver_one(ask_id, env, idle_command, delivery_fd):
+    """Deliver under the ask-only lock, never holding the ledger lock across I/O."""
     with locked() as db:
         row = fetch(db, ask_id)
         if row["delivery"] != "pending":
             return row["delivery"]
 
-        def claim():
-            # A crash or timeout after this point must never replay Enter.
+    def claim():
+        # A crash or timeout after this point must never replay the paste or
+        # Enter. Commit this claim before returning control to tmux.
+        with locked() as db:
             db.execute("UPDATE asks SET delivery='typed, unconfirmed' WHERE id=?", (ask_id,))
-            db.commit()
 
-        if row["expires"] <= time.time():
-            result = "expired"
-        else:
-            result = ask_tmux.deliver(json.loads(row["body"])["target"], env, idle_command, ask_id, row["answer"], claim)
+    if row["expires"] <= time.time():
+        result = "expired"
+    else:
+        result = ask_tmux.deliver(json.loads(row["body"])["target"], env, idle_command, ask_id,
+                                  row["answer"], claim, delivery_fd=delivery_fd)
+    with locked() as db:
         db.execute("UPDATE asks SET delivery=? WHERE id=?", (result, ask_id))
-        return result
+    return result
 
 
 def deliver_pending(_):
+    idle_command = delivery_command()
     if not ledger.DB.exists():
         return
     env = owner_env()
-    with locked() as db:
-        pending = db.execute("SELECT id FROM asks WHERE status='answered' AND delivery='pending' ORDER BY answered_at").fetchall()
-    for (ask_id,) in pending:
-        result = deliver_one(ask_id, env)
-        if result != "pending":
-            print(f"{ask_id}  {DELIVERY_MESSAGES[result].format(id=ask_id)}")
+    with delivery_lock() as fd:
+        if fd is None:
+            return
+        with locked() as db:
+            pending = db.execute("SELECT id FROM asks WHERE status='answered' AND delivery='pending' ORDER BY answered_at").fetchall()
+            # A killed pass may already have marked its answer unconfirmed.
+            answered = db.execute("SELECT body FROM asks WHERE status='answered'").fetchall()
+        sockets = {(json.loads(body)["target"] or {}).get("socket") for (body,) in answered}
+        for socket in sockets:
+            if isinstance(socket, str) and os.path.isabs(socket):
+                try:
+                    if Path(socket).is_socket():
+                        ask_tmux.clear_buffers(socket, env["PATH"])
+                except OSError:
+                    pass
+        for (ask_id,) in pending:
+            result = deliver_one(ask_id, env, idle_command, fd)
+            if result != "pending":
+                print(f"{ask_id}  {DELIVERY_MESSAGES[result].format(id=ask_id)}")
 
 
 def cancel(args):

@@ -13,16 +13,18 @@ from .config import agents
 PANE = re.compile(r"%[0-9]+")
 NUMBER = re.compile(r"[0-9]+")
 SGR = re.compile(r"\x1b\[[0-9;:]*m")
+BUFFER_PREFIX = "fw-ask-"
+BUFFER_NAME = re.compile(BUFFER_PREFIX + r"[0-9a-f]{24}")
 _FIELDS = ("pid", "session_id", "session_name", "session_created", "pane_id",
            "pane_pid", "pane_dead", "pane_in_mode", "pane_current_command", "pane_start_command")
 FORMAT = "\t".join("#{" + field + "}" for field in _FIELDS)
 
 
-def call(socket, path, *argv, data=None):
+def call(socket, path, *argv, data=None, pass_fds=()):
     if os.environ.get("FLEETWRIGHT_ASK_TEST") == "1" and Path(socket).resolve().name != "fw-test":
         raise ValueError("ask tests may only use the fw-test tmux socket")
     source = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
-    return subprocess.run(["tmux", "-S", socket, *argv], **source,
+    return subprocess.run(["tmux", "-S", socket, *argv], **source, pass_fds=pass_fds,
                           capture_output=True, text=True, errors="replace", timeout=4,
                           env={"PATH": path, "LC_ALL": "C.UTF-8"})
 
@@ -185,14 +187,35 @@ def visible_draft(snapshot, column, text):
     return False
 
 
-def deliver(target, env, idle_command, ask_id, answer, claim):
+def delete_buffer(socket, path, buffer):
+    try:
+        call(socket, path, "delete-buffer", "-b", buffer)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def clear_buffers(socket, path):
+    """Remove only our named buffers while no delivery can be using them."""
+    try:
+        names = call(socket, path, "list-buffers", "-F", "#{buffer_name}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    if names.returncode == 0:
+        for name in names.stdout.splitlines():
+            if BUFFER_NAME.fullmatch(name):
+                delete_buffer(socket, path, name)
+
+
+def deliver(target, env, idle_command, ask_id, answer, claim, *, delivery_fd=None):
     """Return a delivery state. Call claim durably before any possible paste."""
     condition = guard(target)
     if not condition:
         return "not delivered"
+    if not idle_command:
+        return "pending"
     pane, socket, path = target["pane"], target["socket"], env["PATH"]
-    buffer = "fw-ask-" + secrets.token_hex(12)
-    loaded = False
+    buffer = BUFFER_PREFIX + secrets.token_hex(12)
+    load_started = False
     attempted = False
     try:
         before = snapshot(target, path, condition)
@@ -201,14 +224,19 @@ def deliver(target, env, idle_command, ask_id, answer, claim):
         condition = ready_guard(condition, target)
         if snapshot(target, path, condition) != before:
             return "pending"
-        if not idle_command or before[2] != "1":
+        if before[2] != "1":
             return "pending"
         hook = subprocess.run([*idle_command, pane], env={**env, "FLEETWRIGHT_ASK_TMUX_SOCKET": socket},
                               cwd=env["HOME"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
         if hook.returncode:
             return "pending"
         prefix = f"Owner's answer to {ask_id}: [owner channel] "
-        loaded = call(socket, path, "load-buffer", "-b", buffer, "-", data=prefix + answer).returncode == 0
+        # A load can time out after reaching the server. Try to delete in
+        # either case, and keep the lock in an in-flight load client if the
+        # parent is killed so the next sweep cannot race that client.
+        load_started = True
+        loaded = call(socket, path, "load-buffer", "-b", buffer, "-", data=prefix + answer,
+                      pass_fds=() if delivery_fd is None else (delivery_fd,)).returncode == 0
         if not loaded or snapshot(target, path, condition) != before:
             return "pending"
         claim()
@@ -243,9 +271,6 @@ def deliver(target, env, idle_command, ask_id, answer, claim):
     except (OSError, subprocess.SubprocessError):
         pass
     finally:
-        if loaded:
-            try:
-                call(socket, path, "delete-buffer", "-b", buffer)
-            except (OSError, subprocess.SubprocessError):
-                pass
+        if load_started:
+            delete_buffer(socket, path, buffer)
     return "typed, unconfirmed" if attempted else "pending"

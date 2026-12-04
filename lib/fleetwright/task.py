@@ -14,7 +14,7 @@ import sys
 import time
 
 from . import ledger
-from .config import executable, settings, state_dir
+from .config import config_path, executable, settings, state_dir
 from .files import write_json
 from .task_policy import Policy
 
@@ -246,11 +246,26 @@ def start(args):
     repo_arg = Path(os.path.abspath(Path(args.repo).expanduser()))
     brief_arg = Path(os.path.abspath(Path(args.brief).expanduser()))
     additions = [Path(os.path.abspath(Path(value).expanduser())) for value in args.add_dir]
+    fixture = config_path().parent if os.environ.get("FLEETWRIGHT_TASK_TEST") == "1" else None
+
+    def check_fixture(path, label):
+        if fixture is not None and not path.resolve().is_relative_to(fixture):
+            raise ValueError(f"{label} must stay under the test config directory in task test mode")
+
+    check_fixture(repo_arg, "--repo")
+    check_fixture(brief_arg, "--brief")
+    for path in additions:
+        check_fixture(path, "--add-dir")
     for path in [repo_arg, brief_arg, *additions]:
         policy.check(path)
     if args.agent == "agy":
         raise ValueError("agy not supported yet")
     repo = Path(line(repo_arg, "rev-parse", "--show-toplevel")).resolve()
+    check_fixture(repo, "--repo Git root")
+    if fixture is not None:
+        for flag in ("--absolute-git-dir", "--git-common-dir"):
+            metadata = Path(line(repo, "rev-parse", "--path-format=absolute", flag))
+            check_fixture(metadata, "--repo Git metadata")
     policy.check(repo)
     brief = brief_arg.resolve(strict=True)
     extra = [path.resolve(strict=True) for path in additions]
@@ -265,6 +280,7 @@ def start(args):
     main_checkout = str(next(worktrees(repo))[0])
     task_id = secrets.token_hex(6)
     worktree = repo.with_name(f"{repo.name}-task-{task_id}")
+    check_fixture(worktree, "--repo task worktree")
     ref = f"task/{task_id}"
     root = directory(task_id)
     policy.worktree(repo, worktree, tree(repo, base) if policy.configured else (),

@@ -43,13 +43,20 @@ requires an idle hook. It receives the pane ID as its final argument and
 the socket path in `FLEETWRIGHT_ASK_TMUX_SOCKET`. Exit 0 only for a known
 empty input prompt, not a draft, permission dialog or unknown UI.
 
-If the pane is busy or no idle hook is set, the answer is recorded as
-`answered` with `delivery: pending`. Run `agent-ask deliver --pending` to
-retry before the ask expires. A vanished pane requires manual retrieval.
+Without `ask.idle_command`, answers are saved but never delivered
+automatically, even by `agent-ask deliver --pending`. Both `answer` and
+`deliver` warn when the hook is missing. Use `agent-ask show ID` to retrieve
+the answer manually, or configure the hook before retrying.
+If the pane is busy, the answer stays `answered` with `delivery: pending`.
+Run `agent-ask deliver --pending` to retry before the ask expires.
+A vanished pane requires manual retrieval.
 Delivery uses bracketed paste. Enter is sent only if the answer appears in
 the composer. If the CLI can't verify that the pane changed after Enter, or
-it can't safely send Enter, it reports `typed, unconfirmed`. Such attempts
-are never replayed automatically. Inspect the pane and use `show` if needed.
+it can't safely send Enter, it reports `typed, unconfirmed`. This can happen
+with long or wrapped answers. If the answer is still in the composer, check
+that it matches `agent-ask show ID`, then press Enter in that session to
+finish. If it's already been submitted, don't send it again. Such attempts
+are never replayed automatically.
 
 The line begins `Owner's answer to <id>: [owner channel]`. Before acting,
 check the pending ID and run `agent-ask show <id> --json` to verify that the
@@ -107,8 +114,10 @@ selects a model. Antigravity headless execution is not supported yet.
 
 Define `data_classes` and `providers` together in the real account's
 `~/.config/fleetwright/config.toml`. `HOME` and `FLEETWRIGHT_CONFIG` overrides
-don't select a different policy. Only `FLEETWRIGHT_TASK_TEST=1` with an
-explicit config and isolated state is intended for fixtures.
+don't select a different policy. `FLEETWRIGHT_TASK_TEST=1` requires an
+explicit config with isolated state. In that mode, `--repo`, `--brief`, and
+every `--add-dir` must resolve under the test config's directory. Git
+metadata and the new worktree must stay there too.
 Without them, the tool says path admission is disabled. A path inherits
 denials from its ancestors. When rules overlap, any denial wins. Unmatched
 paths have no path-based restriction unless you set `data_default_class`.

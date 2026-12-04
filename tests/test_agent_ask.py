@@ -1,5 +1,8 @@
 """Owner asks exercise only private fixtures and, where permitted, a throwaway tmux."""
 import concurrent.futures
+from contextlib import redirect_stdout
+import fcntl
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -111,6 +114,26 @@ class AskTest(unittest.TestCase):
         self.assertIn("phone delivery failed", result.stderr)
         self.assertNotIn(json.loads(self.payload.read_text())["token"], result.stderr)
 
+    def test_missing_idle_command_warns_once_and_leaves_the_answer_pending(self):
+        notice = "agent-ask: automatic delivery disabled because ask.idle_command is not configured."
+        self.assertEqual(self.cli("deliver", "--pending").stderr.splitlines(), [notice])
+        target = dict(socket=str(self.root / "fw-test"), pane="%2", session_id="$3", pane_pid="4567",
+                      generation="999:1234", program="claude", agent="claude")
+        # Record an actual fixture credential bound to the target, without tmux.
+        from fleetwright import ask, ask_auth, ledger
+        with patch.object(ledger, "DB", self.state / "ledger.db"), \
+                patch.object(ask, "settings", return_value={}), \
+                patch.object(ask_auth, "secret_dir", return_value=self.secret), \
+                patch.object(ask_tmux, "detect", return_value=target), \
+                patch.object(ask, "notify") as notify, redirect_stdout(StringIO()):
+            ask.main(["Proceed?"])
+            payload = notify.call_args.args[1]
+        ask_id, token = payload["id"], payload["token"]
+        result = self.cli("answer", ask_id, "--text", "Yes", "--token", "-", data=token + "\n")
+        self.assertEqual(result.stderr.splitlines(), [notice])
+        self.assertEqual(self.cli("deliver", "--pending").stderr.splitlines(), [notice])
+        self.assertEqual(self.show(ask_id)["delivery"], "pending")
+
     def test_tmux_detect_requires_pane_ancestry(self):
         values = "999\t$3\tactive-claude\t1234\t%2\t4567\t0\t0\tclaude\t/usr/bin/env -u TMUX claude\n"
         with patch.dict(os.environ, {"TMUX": "/tmp/socket,999,3", "TMUX_PANE": "%2"}), \
@@ -138,14 +161,20 @@ class AskTest(unittest.TestCase):
         env = {"PATH": "/bin", "HOME": str(self.root)}
         mark = subprocess.CompletedProcess([], 0, ask_tmux.MARK, "")
         prefix = "Owner's answer to test: [owner channel] "
-        answer = "é @mention ' \" ; $PATH #(bad);"
+        answer = "é @mention ' \" ; $PATH #(bad); " + "x" * 900
         before = ("2", "0", "1", "> \n")
-        draft = (str(2 + len(prefix + answer)), "0", "1", "> " + prefix + answer + "\n")
+        rendered = prefix + answer
+        draft = (str(2 + len(rendered)), "0", "1", "> " + rendered + "\n")
         modal = ("8", "1", "1", draft[3] + "1. Allow\n")
+        wrapped = [rendered[i:i + 60] for i in range(0, len(rendered), 60)]
+        wrapped_draft = (str(2 + len(wrapped[-1])), str(len(wrapped) - 1), "1",
+                         "> " + "\n  ".join(wrapped) + "\n")
         for reason, idle, snapshots, status, commands in [
             ("busy", 1, [before]*2, "pending", []),
             ("changed before paste", 0, [before]*2 + [draft], "pending", []),
             ("modal after paste", 0, [before]*3 + [modal]*4,
+             "typed, unconfirmed", ["paste-buffer"]),
+            ("reply wraps beyond the verifier's window", 0, [before]*3 + [wrapped_draft]*4,
              "typed, unconfirmed", ["paste-buffer"]),
             ("no redraw after Enter", 0, [before]*3 + [draft]*6,
              "typed, unconfirmed", ["paste-buffer", "send-keys"]),
@@ -177,17 +206,81 @@ class AskTest(unittest.TestCase):
         with sqlite3.connect(database) as db:
             db.execute("UPDATE asks SET delivery='pending' WHERE id=?", (ask_id,))
 
-        def disconnected(target, env, hook, ident, answer, claim):
+        def disconnected(target, env, hook, ident, answer, claim, *, delivery_fd):
+            def expect_unlocked():
+                with database.with_name("write.lock").open("r") as handle:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            expect_unlocked()
             claim()
+            expect_unlocked()
+            with sqlite3.connect(database) as db:
+                status = db.execute("SELECT delivery FROM asks WHERE id=?", (ask_id,)).fetchone()[0]
+            self.assertEqual(status, "typed, unconfirmed")
             raise RuntimeError("interrupted during paste")
 
-        with patch.object(ledger, "DB", database), patch.object(ask, "options", return_value={}), \
+        with patch.object(ledger, "DB", database), ask.delivery_lock() as fd, \
                 patch.object(ask_tmux, "deliver", side_effect=disconnected) as tx:
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
-                ask.deliver_one(ask_id, {})
-            self.assertEqual(ask.deliver_one(ask_id, {}), "typed, unconfirmed")
+                ask.deliver_one(ask_id, {}, ["/idle"], fd)
+            self.assertEqual(ask.deliver_one(ask_id, {}, ["/idle"], fd), "typed, unconfirmed")
             tx.assert_called_once()
         self.assertEqual(self.show(ask_id)["delivery"], "typed, unconfirmed")
+
+    def test_interrupted_buffer_load_still_deletes_by_name(self):
+        target = dict(socket="/tmp/fw-test", pane="%2", session_id="$3", pane_pid="4567",
+                      generation="999:1234", program="claude", agent="claude")
+        with patch.object(ask_tmux, "snapshot", return_value=("2", "0", "1", "> ")), \
+                patch.object(ask_tmux, "call", side_effect=[subprocess.TimeoutExpired("tmux", 4),
+                                                            subprocess.CompletedProcess([], 0)]) as tmux, \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+            claim = unittest.mock.Mock()
+            self.assertEqual(ask_tmux.deliver(target, {"PATH": "/bin", "HOME": str(self.root)}, ["/idle"],
+                                             "test", "Yes", claim, delivery_fd=123), "pending")
+        load, delete = tmux.call_args_list
+        self.assertEqual(load.args[2:4], ("load-buffer", "-b"))
+        self.assertEqual(load.kwargs["pass_fds"], (123,))
+        self.assertEqual(delete.args[2:], ("delete-buffer", "-b", load.args[4]))
+        claim.assert_not_called()
+
+    def test_retry_cleans_stale_buffers_before_pending_answers_but_not_during_live_delivery(self):
+        from fleetwright import ask, ledger
+        abandoned, token = self.new()
+        self.cli("answer", abandoned, "--text", "Yes", "--token", "-", data=token + "\n")
+        pending, token = self.new()
+        self.cli("answer", pending, "--text", "No", "--token", "-", data=token + "\n")
+        database = self.state / "ledger.db"
+        with sqlite3.connect(database) as db:
+            row = json.loads(db.execute("SELECT body FROM asks WHERE id=?", (abandoned,)).fetchone()[0])
+            row["target"] = {"socket": "/tmp/fw-test"}
+            db.execute("UPDATE asks SET body=?, delivery='typed, unconfirmed' WHERE id=?",
+                       (json.dumps(row), abandoned))
+            db.execute("UPDATE asks SET delivery='pending' WHERE id=?", (pending,))
+        order = []
+        stale = "fw-ask-" + "ab" * 12
+
+        def tmux(socket, path, *argv):
+            order.append(argv)
+            self.assertEqual(socket, "/tmp/fw-test")
+            return subprocess.CompletedProcess([], 0, f"{stale}\nowner-clipboard\nfw-ask-other;\n", "")
+
+        def deliver(target, env, hook, ident, answer, claim, **kwargs):
+            order.append(("deliver", ident))
+            claim()
+            return "sent"
+
+        with patch.object(ledger, "DB", database), patch.object(Path, "is_socket", return_value=True), \
+                patch.object(ask, "options", return_value={"idle_command": ["/idle"]}), \
+                patch.object(ask_tmux, "call", side_effect=tmux), \
+                patch.object(ask_tmux, "deliver", side_effect=deliver), redirect_stdout(StringIO()):
+            with ask.delivery_lock():
+                ask.deliver_pending(None)
+                self.assertEqual(order, [])
+            ask.deliver_pending(None)
+        self.assertEqual(order, [("list-buffers", "-F", "#{buffer_name}"),
+                                 ("delete-buffer", "-b", stale), ("deliver", pending)])
+        self.assertEqual(self.show(abandoned)["delivery"], "typed, unconfirmed")
+        self.assertEqual(self.show(pending)["delivery"], "sent")
 
     @unittest.skipUnless(shutil.which("tmux"), "requires tmux")
     def test_throwaway_tmux_retry_and_bracketed_paste(self):

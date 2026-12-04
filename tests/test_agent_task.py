@@ -172,6 +172,43 @@ class TaskTest(unittest.TestCase):
         self.assertFalse((self.state / "tasks").exists())
         self.assertIn("agy not supported yet", self.launch("agy", ok=False).stderr)
 
+    def test_test_mode_pins_explicit_paths_and_symlink_targets_to_the_fixture(self):
+        with tempfile.TemporaryDirectory() as external:
+            outside = Path(external)
+            brief = outside / "brief.md"
+            brief.touch()
+            for flag, external_path in (("--repo", outside), ("--brief", brief), ("--add-dir", outside)):
+                alias = self.root / "alias"
+                alias.symlink_to(external_path)
+                try:
+                    for path in (external_path, alias):
+                        with self.subTest(flag=flag, path=path):
+                            args = {"--repo": self.repo, "--brief": self.brief, flag: path}
+                            flags = [part for key, value in args.items() for part in (key, str(value))]
+                            result = self.task("start", "--agent", "codex", *flags, ok=False)
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn(f"{flag} must stay under the test config directory", result.stderr)
+                finally:
+                    alias.unlink()
+        self.assertFalse((self.state / "tasks").exists())
+
+    def test_test_mode_refuses_git_roots_and_metadata_outside_the_fixture(self):
+        nested_fixture = self.repo / "fixture"
+        nested_fixture.mkdir()
+        config = nested_fixture / "config.toml"
+        config.write_text(f'state_dir = "{nested_fixture / "state"}"\n')
+        (nested_fixture / "brief.md").touch()
+        with patch.dict(self.env, {"FLEETWRIGHT_CONFIG": str(config)}):
+            result = self.task("start", "--agent", "codex", "--repo", str(nested_fixture),
+                               "--brief", str(nested_fixture / "brief.md"), ok=False)
+        self.assertIn("--repo Git root must stay under the test config directory", result.stderr)
+        linked = nested_fixture / "linked"
+        self.git("worktree", "add", "-b", "fixture-branch", str(linked))
+        with patch.dict(self.env, {"FLEETWRIGHT_CONFIG": str(config)}):
+            result = self.task("start", "--agent", "codex", "--repo", str(linked),
+                               "--brief", str(nested_fixture / "brief.md"), ok=False)
+        self.assertIn("--repo Git metadata must stay under the test config directory", result.stderr)
+
     def test_merge_conflict_aborts_and_linked_checkout_is_supported(self):
         linked = self.root / "linked checkout"
         self.git("worktree", "add", "-b", "feature", str(linked))
