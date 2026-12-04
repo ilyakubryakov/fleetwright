@@ -351,3 +351,21 @@ class TaskTest(unittest.TestCase):
                     policy.check(self.root / "private" / "credential")
             with patch.object(task_policy, "ignores_case", return_value=False):
                 policy.check(self.root / "private" / "credential")
+
+
+class TestModeRootTest(unittest.TestCase):
+    def test_test_config_inside_projects_root_or_above_home_is_refused(self):
+        import pwd
+        from fleetwright import config as fw_config
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            (home / "Projects" / "work").mkdir(parents=True)
+            fake = pwd.struct_passwd(("u", "x", os.getuid(), os.getgid(), "", str(home), "/bin/sh"))
+            for test_config in (home / "Projects" / "t.toml", Path(tmp) / "t.toml"):
+                test_config.write_text(f'state_dir = "{test_config.parent}/state"\n')
+                with self.subTest(config=test_config), \
+                        patch.dict(os.environ, {"FLEETWRIGHT_TASK_TEST": "1", "FLEETWRIGHT_CONFIG": str(test_config)}), \
+                        patch.object(fw_config.pwd, "getpwuid", return_value=fake):
+                    with self.assertRaisesRegex(ValueError, "outside the projects root"):
+                        fw_config.prepare_owner_cli("task")
+                fw_config.settings.cache_clear()
