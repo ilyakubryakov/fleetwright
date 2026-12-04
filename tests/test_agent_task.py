@@ -108,7 +108,7 @@ class TaskTest(unittest.TestCase):
         self.assertEqual((worktree / "result.txt").read_text(), self.brief.read_text())
         argv = json.loads((worktree / "invocation.json").read_text())
         self.assertEqual(argv[:5], ["exec", "--skip-git-repo-check", "-s", "workspace-write", "-C"])
-        self.assertEqual(argv[6:10], ["--add-dir", str(side), "-p", "light"])
+        self.assertEqual(argv[6:10], ["--add-dir", str(side.resolve()), "-p", "light"])
         self.assertEqual(argv[-1], "-")
         self.assertIn("+Second line", self.task("diff", ask_id).stdout)
         self.assertIn(ask_id, self.task("list").stdout)

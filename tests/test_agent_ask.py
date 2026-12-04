@@ -319,6 +319,9 @@ class AskTest(unittest.TestCase):
                     "\t#{session_id}\t#{pane_id}\t#{pane_start_command}")
         self.assertEqual(info.returncode, 0, info.stderr)
         program, socket, pid, sid, pane, start = info.stdout.rstrip("\n").split("\t", 5)
+        # Delivery needs tmux formats from 3.5+ (bracket_paste_flag); older servers fail safe.
+        if not tmux("display-message", "-p", "#{bracket_paste_flag}").stdout.strip():
+            self.skipTest("tmux too old for delivery (no bracket_paste_flag)")
         agent = ask_tmux.start_program(start)
         self.assertTrue(agent, f"no launch program in {start!r}")
         idle = self.root / "idle.py"
@@ -339,7 +342,7 @@ class AskTest(unittest.TestCase):
         self.assertEqual(payload["agent"], agent)
         text = "@mention é ' \" ; $PATH #{pid} #(not a command) { }"
         done = self.cli("answer", ask_id, "--text", "-", "--token", "-", data=token + "\n" + text)
-        self.assertIn("pending delivery", done.stdout)
+        self.assertIn("pending delivery", done.stdout, self.show(ask_id).get("target"))
         self.assertEqual(self.show(ask_id)["delivery"], "pending")
         self.assertIn("answered, pending delivery", self.cli("list").stdout)
         self.assertFalse((self.root / "wire").exists())

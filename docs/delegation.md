@@ -47,6 +47,9 @@ Without `ask.idle_command`, answers are saved but never delivered
 automatically, even by `agent-ask deliver --pending`. Both `answer` and
 `deliver` warn when the hook is missing. Use `agent-ask show ID` to retrieve
 the answer manually, or configure the hook before retrying.
+Delivery also needs a tmux server that provides the `bracket_paste_flag`
+format (tmux 3.8 is tested). Older servers never deliver; the answer stays
+readable with `agent-ask show ID`.
 If the pane is busy, the answer stays `answered` with `delivery: pending`.
 Run `agent-ask deliver --pending` to retry before the ask expires.
 A vanished pane requires manual retrieval.
