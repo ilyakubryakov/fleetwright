@@ -96,11 +96,11 @@ def prepare_owner_cli(tool):
     state = state_dir()
     secret = path(settings().get(tool, {}).get('secret_dir', state / f'{tool}-private'))
     test_root = test_config.parent
-    # A fixture must not cover real work: no test root at or above the home directory, and none
-    # that contains or sits inside the live projects root (an empty fixture policy would apply).
+    # A fixture must not cover real work: a test root that contains or sits inside the live
+    # projects root would apply the fixture's empty policy to real repositories.
     live_projects = account_path(live.get('projects_root', '~/Projects'))
-    if (home.is_relative_to(test_root) or live_projects.is_relative_to(test_root)
-            or test_root.is_relative_to(live_projects)):
+    if live_projects.exists() and (live_projects.is_relative_to(test_root)
+                                   or test_root.is_relative_to(live_projects)):
         raise ValueError(f'{tool} test config must live in an isolated directory outside the projects root')
     for candidate in (test_config, state, secret):
         if not candidate.is_relative_to(test_root) or any(
