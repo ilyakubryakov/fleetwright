@@ -40,6 +40,12 @@ OUTPUT_LIMIT = 20000
 
 PLAN_COLUMNS = {"code_hash": "TEXT", "approved_steps": "TEXT", "approved_at": "REAL", "approved_by": "TEXT",
                 "channel": "TEXT", "prod": "INTEGER", "approval_mac": "TEXT", "repo_state": "TEXT"}
+MESSAGE_FIELDS = {
+    "code": {"code": "000000"}, "title": {"id": "id", "title": "title"},
+    "directory": {"repo": "/repo"}, "agent": {"agent": "agent", "prod": False},
+    "scope": {"hours": 8}, "allowed": {}, "irreversible_commands": {}, "status": {"status": "proposed"},
+    "irreversible": {}, "verify": {}, "rollback": {},
+}
 
 
 def secret():
@@ -337,6 +343,19 @@ def message(key, default, **fields):
     return OPTIONS.get("messages", {}).get(key, default).format(**fields)
 
 
+def validate_messages():
+    messages = OPTIONS.get("messages", {})
+    if not isinstance(messages, dict):
+        raise ValueError("plan.messages must be a table")
+    for key, template in messages.items():
+        if key not in MESSAGE_FIELDS or not isinstance(template, str):
+            raise ValueError(f"plan.messages.{key} must name a supported message and be a string")
+        try:
+            template.format(**MESSAGE_FIELDS[key])
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"invalid plan.messages.{key} template: {error}") from None
+
+
 def describe(plan, plan_id, state=None, code=None, *, include_path=True):
     lines = [message("code", "Approval code: {code} (expires in 2 hours)", code=code)] if code else []
     lines += [message("title", "Plan {id}: {title}", id=plan_id, title=plan["title"]),
@@ -397,15 +416,33 @@ def notify_terminal(plan, plan_id, code):
 def notify(plan, plan_id, code, command):
     if not command:
         return notify_terminal(plan, plan_id, code)
+    test = os.environ.get("FLEETWRIGHT_PLAN_TEST") == "1"
     return deliver(command, {"id": plan_id, "code": code, "plan": plan,
                              "text": safe_display(describe(plan, plan_id, code=code, include_path=False))},
-                   timeout=65)
+                   timeout=65, env=None if test else notification_env(), cwd=None if test else REAL_HOME)
+
+
+def notification_env():
+    """Do not resolve a trusted helper or its interpreter on the caller's PATH."""
+    env = {k: os.environ[k] for k in ("LANG", "LC_ALL", "DISPLAY", "WAYLAND_DISPLAY",
+                                     "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
+    account = pwd.getpwuid(os.getuid())
+    paths = [entry for entry in settings().get("plan_path", os.defpath).split(os.pathsep)
+             if os.path.isabs(entry)]
+    env.update(HOME=str(REAL_HOME), USER=account.pw_name, LOGNAME=account.pw_name,
+               PATH=os.pathsep.join(paths) or os.defpath)
+    ca_bundle = Path("/etc/ssl/certs/ca-certificates.crt")
+    if ca_bundle.is_file():
+        env["SSL_CERT_FILE"] = str(ca_bundle)
+    return env
 
 
 def cmd_propose(args):
     if OPTIONS.get("require_notify", False) and not args.notify:
         sys.exit("agent-plan: use --notify")
     notifier = command_argv(OPTIONS.get("notify_command", []), "plan.notify_command")
+    if notifier and "/" in notifier[0] and os.environ.get("FLEETWRIGHT_PLAN_TEST") != "1":
+        notifier[0] = str(config_path(notifier[0]))
     raw = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
     try:
         plan = validate(json.loads(raw))
@@ -717,6 +754,7 @@ def cmd_list(args):
 
 
 def main():
+    validate_messages()
     parser = argparse.ArgumentParser(usage=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("propose"); p.add_argument("file")
@@ -740,7 +778,3 @@ def main():
     p = sub.add_parser("finish"); p.add_argument("id"); p.set_defaults(func=cmd_finish)
     args = parser.parse_args()
     args.func(args)
-
-
-if __name__ == "__main__":
-    main()

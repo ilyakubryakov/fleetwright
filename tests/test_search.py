@@ -1,5 +1,5 @@
 """fleet-search: chunking, privacy filters, incremental index and hybrid ranking (fake embedder)."""
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -426,6 +426,45 @@ class QueryTests(Base):
         self.assertFalse(db.in_transaction)
         self.assertTrue(result['results'][0]['path'].endswith('Riffs.md'))
 
+    def test_immutable_query_tolerates_commit_while_embedding_but_not_while_reading(self):
+        db, _ = self.index(FakeEmbedder())
+        db.close()
+        index = self.state / 'index.sqlite'
+
+        def update(path):
+            with closing(sqlite3.connect(index)) as writer, writer:
+                writer.execute("UPDATE files SET path=? WHERE title='Riffs'", (path,))
+
+        class ConcurrentEmbedder(FakeEmbedder):
+            def embed(self, texts, keep_alive='30s'):
+                update('/moved-before-read')
+                return super().embed(texts, keep_alive)
+
+        with closing(ss.connect_readonly(self.state, immutable=True)) as reader:
+            result = ss.search(reader, 'riff', ConcurrentEmbedder())
+        self.assertEqual(result['results'][0]['path'], '/moved-before-read')
+        original = ss._search_read
+
+        def concurrent_read(*args):
+            result = original(*args)
+            update('/moved-during-read')
+            return result
+
+        with closing(ss.connect_readonly(self.state, immutable=True)) as reader, \
+                patch.object(ss, '_search_read', concurrent_read), \
+                self.assertRaisesRegex(sqlite3.DatabaseError, 'index changed during the query'):
+            ss.search(reader, 'riff', FakeEmbedder())
+
+    def test_immutable_query_does_not_send_text_to_incompatible_embedding_config(self):
+        db, _ = self.index(FakeEmbedder())
+        db.close()
+        embedder = FakeEmbedder()
+        with closing(ss.connect_readonly(self.state, immutable=True)) as reader, \
+                patch.object(ss, 'MODEL', 'different-model'):
+            result = ss.search(reader, 'riff', embedder)
+        self.assertIn('configuration changed', result['reason'])
+        self.assertEqual(embedder.calls, [])
+
     def test_keyword_mode_is_lexical(self):
         db, _ = self.index(FakeEmbedder())
         embedder = FakeEmbedder()
@@ -453,6 +492,52 @@ class SearchCliTests(Base):
         self.assertIn('Focus mode is on; indexing skipped.', out.getvalue())
         self.assertEqual(response['reason'], 'focus mode')
         self.assertEqual(response['results'][0]['title'], 'Riffs')
+
+    def test_query_ignores_search_hook_failures(self):
+        db, _ = self.index(FakeEmbedder())
+        db.close()
+        for argv, timeout in (([str(self.root / 'missing')], False),
+                              ([sys.executable, '-c', 'raise SystemExit(2)'], False),
+                              (['slow-hook'], True)):
+            with self.subTest(argv=argv), patch.object(ss, 'SEARCH', {**ss.SEARCH, 'busy_command': argv}), \
+                    patch.object(ss, 'STATE', self.state), \
+                    patch.object(ss, 'configured_embedder', return_value=FakeEmbedder()), \
+                    redirect_stderr(io.StringIO()) as errors:
+                if timeout:
+                    with patch.object(ss.subprocess, 'run', side_effect=subprocess.TimeoutExpired(argv, 30)):
+                        result = cli.run_query('riff', 10, save=False)
+                else:
+                    result = cli.run_query('riff', 10, save=False)
+                self.assertEqual(result['mode'], 'hybrid', result['reason'])
+                self.assertEqual(result['results'][0]['title'], 'Riffs')
+                self.assertEqual(errors.getvalue().count('Ignoring search busy hook'), 1)
+
+    def test_index_keeps_walking_after_busy_hook_failure(self):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(ss, 'SEARCH', {'busy_command': ['hook']}), \
+                patch.object(ss, 'STATE', self.state), patch.object(ss, 'default_sources', return_value=self.sources), \
+                patch.object(ss, 'configured_embedder', return_value=None), \
+                patch.object(ss, 'lower_priority'), patch.object(ss.time, 'monotonic', side_effect=iter(range(100))), \
+                patch.object(ss, 'is_busy', side_effect=[False, False, ValueError('hook failed')]) as probe, \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(cli.main(['index']), 0)
+        stats = json.loads(out.getvalue())
+        self.assertFalse(stats['stopped'])
+        self.assertEqual(stats['files'], 3)
+        self.assertEqual(probe.call_count, 3)
+        self.assertEqual(err.getvalue().count('Ignoring search busy hook'), 1)
+
+    def test_first_run_status_query_and_rofi_without_index(self):
+        with patch.object(ss, 'SEARCH', {}), patch.object(ss, 'STATE', self.state), \
+                patch.object(cli, 'LAST', self.state / 'last.json'), \
+                patch.object(ss, 'configured_embedder', return_value=None), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(['status', '--json']), 0)
+            self.assertEqual(json.loads(out.getvalue())['files'], 0)
+            self.assertEqual(cli.run_query('missing', 10, save=False)['results'], [])
+            self.assertFalse(self.state.exists())
+            self.assertIn('No results', self.rofi('2', 'missing'))
+            self.assertTrue((self.state / 'index.sqlite').is_file())
+            self.assertEqual(json.loads((self.state / 'last.json').read_text()), [])
 
     def test_saved_query_uses_custom_timeout_and_open_command(self):
         db, _ = self.index()

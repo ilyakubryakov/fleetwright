@@ -128,6 +128,8 @@ class StateAndDocs(TemporaryHome):
     def test_every_cli_tightens_existing_state_permissions(self):
         state = self.root / 'state/fleetwright'
         state.mkdir(parents=True)
+        self.config.touch()
+        self.env['FLEETWRIGHT_PLAN_TEST'] = '1'
         for tool in sorted((ROOT / 'bin').iterdir()):
             if not tool.is_file():
                 continue
@@ -266,6 +268,7 @@ class RunnerTests(TemporaryHome):
 class PlanTests(TemporaryHome):
     def setUp(self):
         super().setUp()
+        self.env['FLEETWRIGHT_PLAN_TEST'] = '1'
         defaults = patch.object(plan, 'OPTIONS', {})
         defaults.start()
         self.addCleanup(defaults.stop)

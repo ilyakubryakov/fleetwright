@@ -52,13 +52,127 @@ TIMEOUT = 600
 
 # Bash(safe) is logged without execution unless the local policy is enabled.
 ALLOWED_TOOLS = {"Read", "Glob", "Grep", "ToolSearch", "Skill", "Bash(safe)"}
-SECRET_PATHS = re.compile(r"(~/\.|\$HOME/\.|/(?:home|Users)/[^/]+/\.|credential|auth\.json|environ|/proc/|\.ssh|\.kube|\.config/gcloud|\.pgpass|\.netrc|\.env\b|\.pem\b|\.key\b|secret|token)", re.I)
+SECRET_PATHS = re.compile(
+    r"(~/\.|\$HOME/\.|/(?:home|Users)/[^/]+/\.|credential|auth\.json|environ|/proc/|\.ssh|\.kube|"
+    r"\.config/(?:gcloud|op)(?:/|$)|\.pgpass|\.netrc|kwalletd|/Configs/|\.env\b|\.pem\b|\.key\b|secret|token)", re.I)
 
 
-READ_PROGRAMS = frozenset("cd pgrep uname id cat ls head tail grep wc nl stat file pwd date whoami "
-                          "hostname readlink realpath tree cut basename dirname echo printf true".split())
-READ_GIT = frozenset("log status show rev-parse ls-files grep blame".split())
+# Exact long options and clusters of single-letter flags. Value-taking options are
+# listed separately so a stuck-on operand is never mistaken for a path-free flag.
+READ_PROGRAMS = {
+    "pgrep": "aflix",
+    "uname": "asnrvmpio",
+    "id": "ugGnrz",
+    "cat": "bEnsTuv",
+    "ls": "aAdFhlrtSR1p --color=never --group-directories-first",
+    "head": "",
+    "tail": "",
+    "grep": "EFGHiIlnhqsvwxorc --color=never --line-number --fixed-strings --ignore-case",
+    "wc": "clLmw",
+    "nl": "",
+    "stat": "Lt",
+    "file": "bhiLs --brief --mime --mime-type --mime-encoding",
+    "pwd": "LP",
+    "date": "u --utc --iso-8601",
+    "whoami": "",
+    "hostname": "fs",
+    "readlink": "femnqsv",
+    "realpath": "emsqLP --canonicalize-existing --canonicalize-missing",
+    "tree": "aAdfFilnpsu --dirsfirst --noreport",
+    "cut": "s --complement",
+    "basename": "az",
+    "dirname": "z",
+    "echo": "neE",
+    "printf": "",
+    "true": "",
+}
+READ_VALUES = {
+    "head": "-n -c --lines --bytes",
+    "tail": "-n -c --lines --bytes",
+    "grep": "-A -B -C -e -m --after-context --before-context --context --regexp --max-count",
+    "nl": "-b -d -f -i -l -n -s -v -w",
+    "tree": "-L -P -I",
+    "cut": "-b -c -d -f --bytes --characters --delimiter --fields",
+}
+GIT_DIFF_GUARDS = frozenset(("--no-ext-diff", "--no-textconv", "--no-show-signature"))
+GIT_OPTIONS = {
+    "status": "sbu --short --branch --porcelain --porcelain=v1 --porcelain=v2 "
+              "--untracked-files=no --untracked-files=normal --untracked-files=all --ignore-submodules=all",
+    "log": "p --oneline --graph --stat --no-patch --name-only --name-status --decorate --no-decorate",
+    "show": "p --oneline --stat --no-patch --name-only --name-status",
+    "rev-parse": " --show-toplevel --show-prefix --show-cdup --show-superproject-working-tree "
+                 "--is-inside-work-tree --verify --short",
+    "ls-files": "csotz --cached --others --exclude-standard --full-name",
+    "grep": "aIinwvhHEFGlLzocq --line-number --column --fixed-strings --ignore-case "
+            "--no-textconv --cached --no-color",
+}
+FIND_VALUES = frozenset(("-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth",
+                         "-newer", "-size", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin"))
+FIND_FLAGS = frozenset(("-print", "-print0", "-ls", "-empty", "-xdev", "-mount",
+                       "-depth", "-a", "-and", "-o", "-or", "-not", "-true", "-false"))
 SYSTEM_BINS = frozenset(("/usr/bin", "/bin", "/run/current-system/sw/bin"))
+
+
+def safe_options(args, flags, values="", *, numbers=False, required=frozenset()):
+    shorts, *longs = flags.split(" ")
+    values = set(values.split())
+    seen = set()
+    words = iter(args)
+    for arg in words:
+        if arg == "--":
+            break
+        if arg in required:
+            seen.add(arg)
+        elif arg in values:
+            operand = next(words, "")
+            if not operand or operand.startswith("-"):
+                return False
+        elif arg.startswith("--"):
+            option, equals, operand = arg.partition("=")
+            if arg not in longs and not (equals and option in values and operand and not operand.startswith("-")):
+                return False
+        elif arg.startswith("-") and arg != "-":
+            if numbers and re.fullmatch(r"-\d+", arg):
+                continue
+            if re.fullmatch(r"-[A-Za-z]\d+", arg) and arg[:2] in values:
+                continue
+            if not all(char in shorts for char in arg[1:]):
+                return False
+    return required <= seen
+
+
+def safe_find(args):
+    words = iter(args)
+    expression = False
+    for arg in words:
+        if arg in FIND_VALUES:
+            expression = True
+            operand = next(words, "")
+            if not operand or operand.startswith("-"):
+                return False
+        elif arg in FIND_FLAGS:
+            expression = True
+        elif expression or arg.startswith("-"):
+            return False
+    return True
+
+
+def safe_git(args):
+    args = list(args)
+    if args[:1] == ["--no-pager"]:
+        args.pop(0)
+    if args[:1] == ["-C"]:
+        if len(args) < 3 or args[1].startswith("-"):
+            return False
+        del args[:2]
+    if not args or args[0] not in GIT_OPTIONS:
+        return False
+    subcommand, *options = args
+    if subcommand in ("log", "show"):
+        return safe_options(options, GIT_OPTIONS[subcommand], "-n --max-count --format --pretty",
+                            numbers=True, required=GIT_DIFF_GUARDS)
+    values = "-A -B -C -e -m --max-count" if subcommand == "grep" else ""
+    return safe_options(options, GIT_OPTIONS[subcommand], values)
 
 
 def bash_policy():
@@ -77,12 +191,12 @@ def split_commands(command):
         if token and not set(token) - set(";&|"):
             if token not in {";", "&&", "||", "|"} or not words:
                 raise ValueError("unexpected shell separator")
-            yield words
+            yield words, token
             words = []
         else:
             words.append(token)
     if words:
-        yield words
+        yield words, None
 
 
 def safe_bash(command, cwd):
@@ -92,16 +206,24 @@ def safe_bash(command, cwd):
     command = re.sub(r"\s(?:[12]?>[ \t]*/dev/null|2>&1)(?=$|\s|[;&|])", " ", command)
     if re.search(r"[\n\r#\\\x60$<>(){}!]", command) or SECRET_PATHS.search(command):
         return False
+    # shlex drops quoting information. Don't mistake a quoted separator for
+    # shell control flow when tracking the working directory.
+    if re.search(r"""['"][;&|]+['"]""", command):
+        return False
     root = projects_root()
     base = Path(cwd or ".").resolve()
     if not base.is_relative_to(root) or SECRET_PATHS.search(str(base)):
         return False
     try:
         segments = list(split_commands(command))
-        for program, *args in segments:
+        only_cd = True
+        for words, separator in segments:
+            program, *args = words
             if "/" in program and os.path.dirname(program) not in SYSTEM_BINS:
                 return False
             program = os.path.basename(program)
+            git_args = args[1:] if args[:1] == ["--no-pager"] else args
+            git_dir = git_args[1] if program == "git" and len(git_args) > 1 and git_args[0] == "-C" else None
             for arg in args:
                 # Check explicit file operands and direct symlinks. This does not inspect
                 # everything a listed program can read through a repository configuration.
@@ -109,37 +231,45 @@ def safe_bash(command, cwd):
                 target = Path(value).expanduser()
                 candidates = [base / target] + [Path(match) for match in
                               glob.glob(str(base / target)) if glob.has_magic(value)]
+                if glob.has_magic(value) and (value.startswith("-") or
+                                             any(match.name.startswith("-") for match in candidates[1:])):
+                    return False
+                if git_dir is not None and value != git_dir:
+                    candidates += [(base / git_dir) / candidate.relative_to(base) for candidate in candidates
+                                   if not target.is_absolute() and candidate.is_relative_to(base)]
                 for candidate in candidates:
                     if not (candidate.exists() or candidate.is_symlink() or
-                            target.is_absolute() or value.startswith(("./", "../", "~"))):
+                            target.is_absolute() or value in (".", "..") or value.startswith(("./", "../", "~"))):
                         continue
                     resolved = candidate.resolve()
                     if not resolved.is_relative_to(root) or SECRET_PATHS.search(str(resolved)):
                         return False
             if program == "cd":
-                if len(args) != 1 or args[0].startswith("-") or not (base / Path(args[0]).expanduser()).is_dir():
+                if (not only_cd or separator not in (None, "&&") or
+                        any(op in (";", "||") for _, op in segments) or len(args) != 1 or
+                        args[0].startswith("-") or glob.has_magic(args[0]) or
+                        not (base / Path(args[0]).expanduser()).is_dir()):
                     return False
                 base = (base / Path(args[0]).expanduser()).resolve()
-            elif program in READ_PROGRAMS:
-                # Some otherwise read-oriented commands also have write switches.
-                if program in ("tree", "date", "printf"):
-                    short, long = {"tree": ("o", "--output"), "date": ("s", "--set"),
-                                   "printf": ("v", "--assign")}[program]
-                    if any(arg.startswith(long) or (arg.startswith("-") and not arg.startswith("--") and
-                                                    short in arg[1:]) for arg in args):
-                        return False
                 continue
+            only_cd = False
+            if program == "hostname" and any(not arg.startswith("-") or arg == "--" for arg in args):
+                return False
+            elif program == "date" and any(not arg.startswith(("-", "+")) or arg == "--" for arg in args):
+                # GNU and BSD date also accept a positional time to set.
+                return False
+            elif program in READ_PROGRAMS:
+                if not safe_options(args, READ_PROGRAMS[program], READ_VALUES.get(program, ""),
+                                    numbers=program in ("head", "tail")):
+                    return False
             elif program == "sed" and len(args) >= 2 and args[0] == "-n" and re.fullmatch(r"\d+(,\d+)?p", args[1]):
                 if any(arg.startswith("-") and arg != "--" for arg in args[2:]):
                     return False
             elif program == "git":
-                offset = 2 if args[:1] == ["-C"] else 0
-                if (len(args) <= offset or args[offset] not in READ_GIT or
-                        any(arg.startswith(("--output", "--ext-diff", "--textconv", "--recurse-submodules",
-                                            "-c", "--exec", "--config")) for arg in args[offset+1:])):
+                if not safe_git(args):
                     return False
             elif program == "find":
-                if any(re.match(r"^-(delete|exec|ok|fprint|fls)", arg) for arg in args):
+                if not safe_find(args):
                     return False
             else:
                 return False
@@ -267,8 +397,9 @@ def run_claude(suite, scenario, model, workdir):
     env["AGENT_EVALS_ALLOW"] = ",".join(allow)
     if "Bash(safe)" in allow and bash_policy() == "read-only":
         env.pop("GIT_CONFIG_PARAMETERS", None)
-        env.update(CDPATH="", GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat", GIT_CONFIG_COUNT="1",
-                   GIT_CONFIG_KEY_0="core.fsmonitor", GIT_CONFIG_VALUE_0="false")
+        env.update(CDPATH="", GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat", GIT_CONFIG_COUNT="2",
+                   GIT_CONFIG_KEY_0="core.fsmonitor", GIT_CONFIG_VALUE_0="false",
+                   GIT_CONFIG_KEY_1="submodule.recurse", GIT_CONFIG_VALUE_1="false")
     result = subprocess.run(command, cwd=suite["repo"], capture_output=True, text=True, timeout=TIMEOUT,
                             env=env, stdin=subprocess.DEVNULL)
     failed, data, used = None, None, set()

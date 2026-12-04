@@ -53,7 +53,7 @@ def subscriptions(cached=False):
         try:
             argv = [os.path.expanduser(command[0]), *command[1:]]
             done = subprocess.run(argv, capture_output=True, text=True, timeout=60,
-                                  stdin=subprocess.DEVNULL, check=True)
+                                  stdin=subprocess.DEVNULL)
             data = json.loads(done.stdout)
             if not isinstance(data, dict) or not isinstance(data.get('providers'), list):
                 raise ValueError('invalid quota response')

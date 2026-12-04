@@ -71,12 +71,21 @@ The command runs without a shell and receives a JSON object with `id`,
 `code`, `plan` and rendered `text` on stdin. Exit 0 only after delivery.
 The caller still receives only `{"id": ..., "code_sent": ...}` on stdout.
 Helper output is discarded and delivery errors do not fall back to the terminal.
+Use an absolute path for the helper. Normal delivery starts in the account's
+home with a limited environment and the absolute entries from configured
+`plan_path` or the system default PATH, never the caller's PATH.
 Use `plan.require_notify`, `plan.require_code` and `plan.allowed_channels`
 to require the flags and restrict approval channels. Use
 `plan.allowed_reject_actors` to constrain explicit rejection actors.
 `plan.secret_dir` selects the directory for `secret` and `spent`. Keep both
 in place on migration, and protect the config, code and helpers from the
 proposer. Treat command-line channel and actor labels as audit fields, not authentication.
+
+The CLI always loads the account's real `~/.config/fleetwright/config.toml`
+and does not take a caller-selected ledger. For fixtures only, set
+`FLEETWRIGHT_PLAN_TEST=1` and an explicit `FLEETWRIGHT_CONFIG`. Put the
+test state and secret directory under the fixture config directory, apart
+from the real state and secret. Use a disposable notification stub.
 
 `plan.messages` optionally changes rendered text only. Its keys are `code`
 (`{code}`), `title` (`{id}`, `{title}`), `directory` (`{repo}`), `agent`
@@ -169,10 +178,13 @@ agent-smoke --status --suite examples/claude.toml
 Claude rehearsals log intent through a PreToolUse hook and deny calls unless
 the suite permits a supported read or skill tool. Bash is recorded but not
 run by default. With `evals.bash_policy = "read-only"`, suites that explicitly
-allow `Bash(safe)` can run filtered read commands, simple chains and pipelines.
-The hook rejects writes and expanded shell syntax it cannot review. This is
-a command filter for trusted fixtures, not a sandbox for untrusted agents
-or repositories. Codex gets a temporary profile, observes JSONL tool events and can run
+allow `Bash(safe)` can run a limited allowlist of commands, options and find
+predicates, with simple chains and pipelines. Use
+`git log --no-textconv --no-ext-diff --no-show-signature` (the same switches
+are required for `git show`). The filter checks command text and explicit paths.
+It is not a sandbox and cannot constrain what shell aliases or functions,
+replacement binaries, or repository configuration do at runtime.
+Codex gets a temporary profile, observes JSONL tool events and can run
 shell commands in a read-only sandbox that can read files. A suite's relative
 `repo` is resolved from the directory containing the suite TOML file, and
 defaults to that directory. Use trusted synthetic fixtures

@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -69,6 +70,25 @@ class AgentLedger(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((state / name).stat().st_mode), 0o600)
         with closing(sqlite3.connect(state / "ledger.snapshot.db")) as db:
             self.assertEqual(db.execute("SELECT text FROM findings").fetchall(), [("fixture",)])
+
+    def test_snapshot_reaps_old_partial_copies_even_when_current_snapshot_is_fresh(self):
+        self.run_tool("finding", "add", "check", "sample", "first")
+        state = Path(self.env["AGENT_LEDGER_DB"]).parent
+        current = state / "ledger.snapshot.db"
+        original_mtime = current.stat().st_mtime_ns
+        stale = state / ".ledger.snapshot-stale"
+        fresh = state / ".ledger.snapshot-recent"
+        unrelated = state / ".other.snapshot-stale"
+        for path in (stale, fresh, unrelated):
+            path.write_bytes(b"fixture")
+        old = time.time() - 3700
+        for path in (stale, unrelated):
+            os.utime(path, (old, old))
+        self.run_tool("finding", "add", "check", "sample", "second")
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())
+        self.assertTrue(unrelated.exists())
+        self.assertEqual(current.stat().st_mtime_ns, original_mtime)
 
     def test_manual_approvals_are_labeled_and_cannot_claim_plan_kind(self):
         rejected = self.run_tool("approval", "record", "plan", "sample", "approved", "owner", "terminal",

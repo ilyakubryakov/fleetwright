@@ -76,8 +76,19 @@ class BudgetSources(unittest.TestCase):
             self.assertEqual([row['used'] for row in budget.subscriptions(cached=True)], [84, 47])
             command.assert_called_once_with([str(self.root / 'bin/quota-adapter'), '--json'],
                                             capture_output=True, text=True, timeout=60,
-                                            stdin=subprocess.DEVNULL, check=True)
+                                            stdin=subprocess.DEVNULL)
         self.assertEqual(filename.read_bytes(), original)
+
+    def test_nonzero_adapter_preserves_valid_partial_results(self):
+        live = {'providers': [{'id': 'claude', **provider(47)}]}
+        adapter = self.root / 'partial.py'
+        adapter.write_text(f'print({json.dumps(live)!r})\nraise SystemExit(2)\n')
+        budget.BUDGET['command'] = [sys.executable, str(adapter)]
+        row, = budget.subscriptions()
+        self.assertEqual((row['used'], row['stale']), (47, False))
+        adapter.write_text('print("not JSON")\nraise SystemExit(2)\n')
+        row, = budget.subscriptions()
+        self.assertEqual((row['used'], row['stale']), (47, True))
 
     def test_key_file_fallback_probe_cache_reuse_and_chronology(self):
         budget.BUDGET['local_cache_file'] = 'panel/probes.json'

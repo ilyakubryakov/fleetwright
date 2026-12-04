@@ -282,8 +282,9 @@ def chunk(text, kind='md'):
 class BusyWatch:
     """Recheck a configured command during index work without spawning per file."""
 
-    def __init__(self, command):
+    def __init__(self, command, log=None):
         self.command = command
+        self.log = log or (lambda line: print(line, file=sys.stderr))
         self.checked = float('-inf')
         self.active = False
 
@@ -291,7 +292,12 @@ class BusyWatch:
         if self.command == []:
             return False
         if time.monotonic() - self.checked >= 0.25:
-            self.active = is_busy(self.command)
+            try:
+                self.active = is_busy(self.command)
+            except ValueError as error:
+                self.log(f'Ignoring search busy hook for this run: {error}')
+                self.command = []
+                self.active = False
             self.checked = time.monotonic()
         return self.active
 
@@ -422,12 +428,24 @@ class ImmutableIndex(sqlite3.Connection):
                 out.append(None)
         return out
 
+    def embedding_signature(self):
+        # A separate short read keeps pages from before embedding out of the
+        # connection that will rank the results.
+        with contextlib.closing(connect_readonly(self.watched[0].parent, immutable=True)) as db:
+            return meta(db, 'signature')
 
-def connect_readonly(state=None, *, immutable=False):
+
+def connect_readonly(state=None, *, immutable=False, create=False):
     """No state writes when immutable is set, even SQLite shared-memory setup."""
     path = Path(state or STATE) / 'index.sqlite'
     if not path.is_file():
-        raise FileNotFoundError(f'no search index at {path}; run fleet-search index')
+        # A first saved query may initialize the index. Status and --no-save
+        # use the same empty schema without creating any files or sidecars.
+        if create:
+            return connect(state)
+        db = sqlite3.connect(':memory:')
+        initialize_schema(db)
+        return db
     uri = path.resolve().as_uri() + '?mode=ro'
     if not immutable:
         return sqlite3.connect(uri, uri=True)
@@ -444,6 +462,14 @@ def connect(state=None):
     db = sqlite3.connect(path)
     os.chmod(path, 0o600)
     db.execute('PRAGMA journal_mode=WAL')
+    initialize_schema(db)
+    for wal in ('index.sqlite-wal', 'index.sqlite-shm'):
+        with contextlib.suppress(OSError):
+            os.chmod(state / wal, 0o600)
+    return db
+
+
+def initialize_schema(db):
     db.execute('PRAGMA foreign_keys=ON')
     # Dropped rows (a file that turned out to hold a secret) must not linger in free pages.
     db.execute('PRAGMA secure_delete=ON')
@@ -462,10 +488,6 @@ def connect(state=None):
     ''' + FTS_TABLE + ';')
     enable_fts_secure_delete(db)
     db.commit()
-    for wal in ('index.sqlite-wal', 'index.sqlite-shm'):
-        with contextlib.suppress(OSError):
-            os.chmod(state / wal, 0o600)
-    return db
 
 
 def enable_fts_secure_delete(db):
@@ -744,14 +766,23 @@ def search(db, text, embedder=None, limit=10, lexical_only=False, sources=None,
            *, lexical_reason='keyword-only mode'):
     """Hybrid query. Returns the JSON contract (see fleet-search --help).
     sources: optional set of source names (vault, projects, or a configured extra source) to keep."""
-    before = db.stamp() if isinstance(db, ImmutableIndex) else None
-    if not lexical_only and embedder is not None and meta(db, 'signature') != index_signature():
+    immutable = isinstance(db, ImmutableIndex)
+    signature = None
+    if not lexical_only and embedder is not None:
+        signature = index_signature()
+        indexed = db.embedding_signature() if immutable else meta(db, 'signature')
+    if signature is not None and indexed != signature:
         qvec, reason = None, 'embedding configuration changed; run fleet-search index'
     else:
         qvec, reason = _embed_query(text, embedder, lexical_only, lexical_reason)
+    # Embedding can wait on a remote service. Do not start the immutable read
+    # window or load any pages into its cache until that wait is over.
+    before = db.stamp() if immutable else None
     # One read transaction: a concurrent index run cannot mix old rows with new ones.
     db.execute('BEGIN')
     try:
+        if immutable and signature is not None and meta(db, 'signature') != signature:
+            qvec, reason = None, 'embedding configuration changed; run fleet-search index'
         result = _search_read(db, text, qvec, reason, limit, sources)
     finally:
         db.rollback()

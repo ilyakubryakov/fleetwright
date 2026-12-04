@@ -9,7 +9,7 @@ import sys
 
 from . import search as ss
 from .files import write_json
-from .hooks import command_argv, is_busy
+from .hooks import command_argv
 
 LAST = ss.STATE / 'last.json'
 ROW_MARK = '\u2063'
@@ -23,14 +23,15 @@ def busy_reason():
 
 
 def run_query(text, limit, *, save=True, sources=None):
-    busy = is_busy(ss.SEARCH.get('busy_command', []))
+    busy = ss.BusyWatch(ss.SEARCH.get('busy_command', []))()
     timeout = ss.EMBEDDING.get('query_timeout_saved_seconds', 15) if save else 15
     if type(timeout) not in (int, float) or not 0 < timeout < float('inf'):
         raise ValueError('embedding.query_timeout_saved_seconds must be finite and positive')
     try:
-        with closing(ss.connect_readonly(immutable=not save)) as db:
+        with closing(ss.connect_readonly(immutable=not save, create=save)) as db:
             result = ss.search(db, text, None if busy else ss.configured_embedder(timeout), limit,
-                               lexical_only=busy, sources=sources, lexical_reason=busy_reason())
+                               lexical_only=busy, sources=sources,
+                               lexical_reason=busy_reason() if busy else 'keyword-only mode')
     except ss.sqlite3.DatabaseError as error:
         raise ValueError(f'could not read search index ({error}); retry after indexing finishes') from error
     if save:

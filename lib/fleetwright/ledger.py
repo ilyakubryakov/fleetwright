@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -442,12 +443,24 @@ def cmd_import(args):
 def snapshot(db):
     """Keep a consistent local copy of the live WAL database, at most once an hour."""
     target = DB.with_name(DB.stem + ".snapshot.db")
+    now = time.time()
+    prefix = f".{DB.stem}.snapshot-"
+    # Callers hold the writer lock. Reap old partial copies left by killed writers
+    # even when the last successful snapshot is still fresh.
+    for partial in DB.parent.iterdir():
+        if partial.name.startswith(prefix):
+            try:
+                info = partial.lstat()
+                if stat.S_ISREG(info.st_mode) and now - info.st_mtime >= 3600:
+                    partial.unlink()
+            except FileNotFoundError:
+                pass
     if target.exists():
         target.chmod(0o600)
-        if time.time() - target.stat().st_mtime < 3600:
+        if now - target.stat().st_mtime < 3600:
             return
     # SQLite accepts an existing empty file. Make it private before it writes any data.
-    fd, filename = tempfile.mkstemp(prefix=f".{DB.stem}.snapshot-", dir=DB.parent)
+    fd, filename = tempfile.mkstemp(prefix=prefix, dir=DB.parent)
     partial = Path(filename)
     try:
         os.fchmod(fd, 0o600)

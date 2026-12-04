@@ -24,7 +24,7 @@ def is_busy(command, cwd=None):
     return result.returncode == 0
 
 
-def deliver(argv, payload, *, timeout):
+def deliver(argv, payload, *, timeout, env=None, cwd=None):
     """Keep payload and hook output out of argv and out of parent logs."""
     argv = command_argv(argv, "notification command")
     if not argv:
@@ -32,6 +32,6 @@ def deliver(argv, payload, *, timeout):
     try:
         return subprocess.run(argv, input=json.dumps(payload, ensure_ascii=False),
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              text=True, timeout=timeout).returncode == 0
+                              text=True, timeout=timeout, env=env, cwd=cwd).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False

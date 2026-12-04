@@ -6,6 +6,11 @@ macOS. `FLEETWRIGHT_CONFIG` overrides that location. Paths expand `~`;
 prefer absolute paths for scheduled jobs. See the fully commented
 [example configuration](../config.example.toml).
 
+`agent-plan` is the exception. It uses the account home from the system
+user database and reads `~/.config/fleetwright/config.toml` there. It ignores
+caller config, XDG state and ledger overrides. An operator can symlink that
+file to a trusted config kept elsewhere.
+
 | Keys | Defaults and meaning |
 | --- | --- |
 | `projects_root`, `vault_path` | `~/Projects`, `~/Vault`. Roots for discovery and notes. |
