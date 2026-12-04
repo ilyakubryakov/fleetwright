@@ -385,7 +385,9 @@ class AgentLedger(unittest.TestCase):
         self.run_tool("approval", "record", "release", "r1", "approved", "operator", "terminal")
         self.run_tool("finding", "add", "drift", "sample-beta", "x")
         data = json.loads(self.run_tool("summary").stdout)
-        self.assertEqual(set(data), {"plans", "approvals", "denied", "findings", "smoke", "evals", "findings_open", "denied_repos", "usage"})
+        self.assertTrue({"plans", "approvals", "denied", "findings", "smoke", "evals",
+                         "findings_open", "denied_repos", "usage"} <= data.keys())
+        self.assertEqual(data["asks"], [])
         self.assertEqual(data["approvals"][0]["channel"], "terminal")
         self.assertEqual(data["approvals"][0]["source"], "manual")
         self.assertEqual(data["findings"][0]["text"], "x")

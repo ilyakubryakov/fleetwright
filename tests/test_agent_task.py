@@ -1,0 +1,316 @@
+"""Use temporary Git repositories and fake agent executables only."""
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class TaskTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "project"
+        self.repo.mkdir()
+        self.state = self.root / "state"
+        self.config = self.root / "config.toml"
+        self.config.write_text(f'state_dir = "{self.state}"\n')
+        self.brief = self.root / "brief.md"
+        self.brief.write_text("Test brief\nSecond line\n")
+        programs = self.root / "bin"
+        programs.mkdir()
+        fake = textwrap.dedent(r"""
+            import json, os, subprocess, sys, time
+            from pathlib import Path
+            agent = Path(sys.argv[0]).name
+            print("full stdout", file=sys.stderr if agent == "claude" else sys.stdout, flush=True)
+            data = sys.stdin.read()
+            if "timeout" in data:
+                time.sleep(20)
+            if "hold-agent" in data:
+                child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+                Path("child-pid").write_text(str(child.pid))
+                time.sleep(60)
+            if "nested-repo" in data:
+                Path("nested").mkdir()
+                subprocess.run(["git", "init", "-q", "nested"], check=True)
+                Path("nested/file").touch()
+                subprocess.run(["git", "-C", "nested", "add", "."], check=True)
+                subprocess.run(["git", "-C", "nested", "-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+                                "-c", "commit.gpgsign=false", "commit", "-qm", "Nested"], check=True)
+            if "ignored-file" in data:
+                Path(".gitignore").write_text("ignored.txt\n")
+                Path("ignored.txt").write_text("ignored data")
+            Path("result.txt").write_text(data)
+            Path("invocation.json").write_text(json.dumps(sys.argv[1:]))
+            if "no final" not in data:
+                if agent == "codex":
+                    Path(sys.argv[sys.argv.index("-o") + 1]).write_text("The final message.\n")
+                else:
+                    print(json.dumps({"type": "result", "result": "The final message.", "is_error": False}))
+        """)
+        for name in ("claude", "codex"):
+            exe = programs / name
+            exe.write_text(f"#!{sys.executable}\n" + fake)
+            exe.chmod(0o700)
+        self.env = {**os.environ, "FLEETWRIGHT_CONFIG": str(self.config), "FLEETWRIGHT_TASK_TEST": "1",
+                    "PATH": str(programs) + os.pathsep + os.environ["PATH"]}
+        self.env.pop("AGENT_LEDGER_DB", None)
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", "Test Operator")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "commit.gpgsign", "false")
+        (self.repo / "original.txt").write_text("original\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "Initial")
+
+    def git(self, *args, cwd=None):
+        out = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd or self.repo,
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout
+
+    def task(self, *args, ok=True, cwd=None):
+        result = subprocess.run([sys.executable, "-I", str(ROOT / "bin/agent-task"), *args], env=self.env,
+                                cwd=cwd or self.repo, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                timeout=12)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def launch(self, name="codex", *more, ok=True):
+        return self.task("start", "--agent", name, "--repo", str(self.repo), "--brief", str(self.brief),
+                         *more, ok=ok)
+
+    def task_record(self, result):
+        return json.loads(self.task("show", re.search(r"Task ([a-f0-9]{12}) started", result.stdout)[1]).stdout)
+
+    def test_codex_from_head_review_merge_and_discard(self):
+        side = self.root / "side"
+        side.mkdir()
+        result = self.launch("codex", "--profile", "light", "--title", "Test result", "--add-dir", str(side))
+        self.assertIn("no data policy configured", result.stderr)
+        record = self.task_record(result)
+        ask_id = record["id"]
+        worktree = Path(record["worktree"])
+        self.assertEqual(record["status"], "succeeded")
+        self.assertEqual((worktree / "result.txt").read_text(), self.brief.read_text())
+        argv = json.loads((worktree / "invocation.json").read_text())
+        self.assertEqual(argv[:5], ["exec", "--skip-git-repo-check", "-s", "workspace-write", "-C"])
+        self.assertEqual(argv[6:10], ["--add-dir", str(side), "-p", "light"])
+        self.assertEqual(argv[-1], "-")
+        self.assertIn("+Second line", self.task("diff", ask_id).stdout)
+        self.assertIn(ask_id, self.task("list").stdout)
+        self.assertIn("Test Operator|Test result", self.git("log", "-1", "--format=%an|%B", cwd=worktree))
+        self.assertNotEqual(self.task("merge", ask_id, cwd=worktree, ok=False).returncode, 0)
+        (self.repo / "dirty").touch()
+        self.assertNotEqual(self.task("merge", ask_id, ok=False).returncode, 0)
+        (self.repo / "dirty").unlink()
+        self.task("merge", ask_id, "--no-ff")
+        self.assertEqual((self.repo / "result.txt").read_text(), self.brief.read_text())
+        self.assertNotEqual(self.task("discard", ask_id, ok=False).returncode, 0)
+        self.task("discard", ask_id, "--yes")
+        self.assertFalse(worktree.exists())
+        self.assertNotIn(record["task_branch"], self.git("branch", "--list"))
+        self.assertTrue((self.state / "tasks" / ask_id / "final.md").is_file())
+        with sqlite3.connect(self.state / "ledger.db") as db:
+            self.assertEqual(db.execute("SELECT entry,agent FROM runs").fetchall(), [("agent-task", "codex")])
+
+    def test_claude_json_final_and_allow_dirty(self):
+        original = self.repo / "original.txt"
+        original.write_text("dirty\n")
+        self.assertIn("dirty", self.launch(ok=False).stderr)
+        record = self.task_record(self.launch("claude", "--allow-dirty", "--profile", "example-model"))
+        worktree = Path(record["worktree"])
+        self.assertEqual((worktree / "original.txt").read_text(), "original\n")
+        argv = json.loads((worktree / "invocation.json").read_text())
+        self.assertEqual(argv, ["-p", "--permission-mode", "acceptEdits", "--output-format", "json",
+                                "--model", "example-model"])
+        self.assertEqual((self.state / "tasks" / record["id"] / "final.md").read_text(), "The final message.\n")
+
+    def test_timeout_and_final_required(self):
+        self.brief.write_text("timeout")
+        timeout = self.task_record(self.launch("codex", "--timeout", "1", ok=False))
+        self.assertEqual((timeout["exit_code"], timeout["status"]), (124, "failed"))
+        self.assertLess(timeout["duration"], 4)
+        self.brief.write_text("no final")
+        empty = self.task_record(self.launch(ok=False))
+        self.assertEqual((empty["exit_code"], empty["status"]), (0, "failed"))
+        self.assertIn("agent produced no final message", empty["errors"])
+
+    def test_policy_rejects_repo_brief_extra_and_symlink_targets_before_launch(self):
+        hidden = self.root / "restricted"
+        hidden.mkdir()
+        private = hidden / "secret.md"
+        private.write_text("fake protected fixture")
+        allowed = self.root / "extras"
+        allowed.mkdir()
+        (allowed / "sneaky").symlink_to(private)
+        (self.repo / "sneaky").symlink_to(private)
+        def config(*paths):
+            rules = ",\n".join(f'{{glob={json.dumps(str(p))},class="secret"}}' for p in paths)
+            self.config.write_text(f'state_dir = "{self.state}"\ndata_classes = [{rules}]\n[providers]\nsecret = []\n')
+        for path in (self.repo, self.brief, hidden):
+            config(path)
+            extra = ["--add-dir", str(allowed)] if path == hidden else []
+            denied = self.launch("codex", "--allow-dirty", *extra, ok=False)
+            self.assertIn("data class secret", denied.stderr)
+        self.git("add", "sneaky")
+        self.git("commit", "-m", "tracked link")
+        self.assertIn("data class secret", self.launch(ok=False).stderr)
+        self.assertFalse((self.state / "tasks").exists())
+        self.assertIn("agy not supported yet", self.launch("agy", ok=False).stderr)
+
+    def test_merge_conflict_aborts_and_linked_checkout_is_supported(self):
+        linked = self.root / "linked checkout"
+        self.git("worktree", "add", "-b", "feature", str(linked))
+        result = self.task("start", "--agent", "codex", "--repo", str(linked), "--brief", str(self.brief))
+        record = self.task_record(result)
+        ident = record["id"]
+        self.assertIn(str(linked), self.task("merge", ident, ok=False).stderr)
+        (linked / "result.txt").write_text("conflicting branch\n")
+        self.git("add", ".", cwd=linked)
+        self.git("commit", "-m", "Conflict", cwd=linked)
+        before = self.git("rev-parse", "HEAD", cwd=linked)
+        conflict = self.task("merge", ident, cwd=linked, ok=False)
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("merge --abort restored", conflict.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=linked), before)
+        self.assertEqual(self.git("status", "--porcelain", cwd=linked), "")
+        self.assertEqual((linked / "result.txt").read_text(), "conflicting branch\n")
+        self.assertEqual(self.task_record(result)["status"], "succeeded")
+        self.git("revert", "--no-edit", "HEAD", cwd=linked)
+        self.task("merge", ident, cwd=linked)
+        self.assertEqual((linked / "result.txt").read_text(), self.brief.read_text())
+        self.git("worktree", "remove", str(linked))
+        self.task("discard", ident, "--yes")
+
+    def test_refuses_gitlinks_and_reports_current_ignored_outputs_before_removal(self):
+        self.brief.write_text("nested-repo")
+        nested = self.task_record(self.launch(ok=False))
+        self.assertEqual(nested["status"], "failed")
+        self.assertIsNone(nested["commit"])
+        self.assertIn("Git links", " ".join(nested["errors"]))
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=Path(nested["worktree"])).strip(), nested["base"])
+        self.brief.write_text("ignored-file")
+        completed = self.task_record(self.launch())
+        self.assertEqual(completed["ignored_outputs"], ["ignored.txt"])
+        worktree = Path(completed["worktree"])
+        (worktree / ".gitignore").write_text("ignored.txt\nlate.txt\n")
+        (worktree / "late.txt").touch()
+        done = self.task("discard", completed["id"], "--yes")
+        self.assertIn('Ignored outputs being removed: ["ignored.txt", "late.txt"]', done.stdout)
+        self.assertEqual(json.loads(self.task("show", completed["id"]).stdout)["ignored_outputs"],
+                         ["ignored.txt", "late.txt"])
+        self.assertFalse(worktree.exists())
+
+    def running_task(self):
+        self.brief.write_text("hold-agent")
+        process = subprocess.Popen([sys.executable, "-I", str(ROOT / "bin/agent-task"), "start",
+                                    "--agent", "codex", "--repo", str(self.repo), "--brief", str(self.brief)],
+                                   env=self.env, cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   stdin=subprocess.DEVNULL, text=True)
+        self.addCleanup(process.communicate, timeout=5)
+        self.addCleanup(lambda: process.kill() if process.poll() is None else None)
+        assert process.stdout is not None
+        first = process.stdout.readline()
+        ident = re.search(r"Task ([a-f0-9]{12}) started", first)[1]
+        state = self.state / "tasks" / ident / "task.json"
+        for _ in range(100):
+            record = json.loads(state.read_text())
+            handle = Path(record["worktree"]) / "child-pid"
+            if record.get("child_pid") and handle.is_file() and handle.read_text():
+                return process, ident, record["child_pid"], int(handle.read_text())
+            time.sleep(.025)
+        self.fail("fake agent did not start")
+
+    def assert_process_stopped(self, pid):
+        for _ in range(100):
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+            if state.returncode or state.stdout.startswith("Z"):
+                return
+            time.sleep(.025)
+        self.fail(f"process {pid} survived")
+
+    def test_signal_kills_child_group_and_marks_failed(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                process, ident, leader, child = self.running_task()
+                self.assertNotEqual(self.task("discard", ident, "--yes", ok=False).returncode, 0)
+                self.assertEqual(json.loads(self.task("show", ident).stdout)["status"], "running")
+                process.send_signal(sig)
+                process.communicate(timeout=5)
+                for pid in (leader, child):
+                    self.assert_process_stopped(pid)
+                record = json.loads(self.task("show", ident).stdout)
+                self.assertEqual((record["status"], record["exit_code"]), ("failed", 128 + sig))
+                self.assertIn(sig.name, " ".join(record["errors"]))
+
+    def test_reaper_marks_dead_launchers_failed_on_list_show_and_start(self):
+        process, ident, leader, child = self.running_task()
+        process.kill()
+        process.communicate(timeout=5)
+        record = json.loads(self.task("show", ident).stdout)
+        self.assertEqual(record["status"], "failed")
+        for pid in (leader, child):
+            self.assert_process_stopped(pid)
+        state = self.state / "tasks" / ident / "task.json"
+        record.update(status="running", pid=process.pid, pid_identity="dead", child_pid=None)
+        state.write_text(json.dumps(record))
+        self.assertEqual(json.loads(self.task("list").stdout)["status"], "failed")
+        state.write_text(json.dumps(record))
+        self.task("start", "--agent", "agy", "--repo", str(self.repo), "--brief", str(self.brief), ok=False)
+        self.assertEqual(json.loads(state.read_text())["status"], "failed")
+
+    def test_nonfixture_cli_uses_real_home_state_and_policy(self):
+        real, fake = self.root / "account", self.root / "spoof"
+        trusted = real / ".config/fleetwright"
+        trusted.mkdir(parents=True)
+        fake.mkdir()
+        (trusted / "config.toml").write_text(
+            'state_dir = "~/.state"\ndata_classes = [{glob="~/private",class="private"}]\n'
+            '[providers]\nprivate = []\n')
+        brief = real / "private/brief.md"
+        brief.parent.mkdir()
+        brief.touch()
+        script = ("import pwd,runpy,sys,types; p,home,*args=sys.argv[1:]; "
+                  "pwd.getpwuid=lambda uid:types.SimpleNamespace(pw_dir=home); "
+                  "sys.argv=[p,*args]; runpy.run_path(p, run_name='__main__')")
+        env = {**self.env, "HOME": str(fake), "XDG_STATE_HOME": str(fake), "XDG_CONFIG_HOME": str(fake),
+               "AGENT_LEDGER_DB": str(fake / "injected.db")}
+        env.pop("FLEETWRIGHT_TASK_TEST")
+        result = subprocess.run([sys.executable, "-I", "-c", script, str(ROOT / "bin/agent-task"), str(real),
+                                 "start", "--agent", "codex", "--repo", str(self.repo), "--brief", str(brief)],
+                                env=env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=5)
+        self.assertIn("data class private", result.stderr)
+        self.assertFalse(self.state.exists())
+        self.assertFalse((real / ".state/tasks").exists())
+
+    def test_policy_realpaths_glob_prefixes_and_case_insensitive_volumes(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        from fleetwright import task_policy
+        private = self.root / "Private"
+        private.mkdir()
+        alias = self.root / "Alias"
+        alias.symlink_to(private)
+        for glob in (alias, alias / "**" / "Credential"):
+            policy = task_policy.Policy(
+                {"data_classes": [{"glob": str(glob), "class": "secret"}], "providers": {"secret": []}}, "claude")
+            with self.assertRaisesRegex(ValueError, "secret"):
+                policy.check(private / "Credential")
+            with patch.object(task_policy, "ignores_case", return_value=True):
+                with self.assertRaisesRegex(ValueError, "secret"):
+                    policy.check(self.root / "private" / "credential")
+            with patch.object(task_policy, "ignores_case", return_value=False):
+                policy.check(self.root / "private" / "credential")

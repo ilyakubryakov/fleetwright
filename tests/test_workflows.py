@@ -130,6 +130,8 @@ class StateAndDocs(TemporaryHome):
         state.mkdir(parents=True)
         self.config.touch()
         self.env['FLEETWRIGHT_PLAN_TEST'] = '1'
+        self.env['FLEETWRIGHT_ASK_TEST'] = '1'
+        self.env['FLEETWRIGHT_TASK_TEST'] = '1'
         for tool in sorted((ROOT / 'bin').iterdir()):
             if not tool.is_file():
                 continue

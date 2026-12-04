@@ -58,6 +58,9 @@ SCHEMA = [
     "CREATE INDEX IF NOT EXISTS calls_at ON calls(at)",
     """CREATE TABLE IF NOT EXISTS approvals (
         id INTEGER PRIMARY KEY, at REAL, kind TEXT, ref TEXT, decision TEXT, by TEXT, channel TEXT, note TEXT, source TEXT)""",
+    """CREATE TABLE IF NOT EXISTS asks (
+        id TEXT PRIMARY KEY, created REAL NOT NULL, expires REAL NOT NULL,
+        status TEXT NOT NULL, body TEXT NOT NULL, answer TEXT, answered_at REAL, delivery TEXT)""",
     """CREATE TABLE IF NOT EXISTS plans (
         id TEXT PRIMARY KEY, agent TEXT, repo TEXT, title TEXT, status TEXT, created REAL, updated REAL,
         hash TEXT, file TEXT, body TEXT)""",
@@ -588,8 +591,8 @@ def cmd_eval(args):
 
 def cmd_approval(args):
     kind, ref, decision, by, channel, *note = args.rest
-    if kind.casefold() == "plan":
-        sys.exit("agent-ledger: use agent-plan to record plan approvals")
+    if kind.casefold() in {"plan", "ask"}:
+        sys.exit(f"agent-ledger: use agent-{kind.casefold()} to record {kind.casefold()} decisions")
     lock = writer_lock()
     db = connect()
     db.execute("INSERT INTO approvals (at, kind, ref, decision, by, channel, note, source) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual')",
@@ -602,7 +605,7 @@ def cmd_summary(args):
     """One JSON for the dashboard: open plans, recent approvals, refused
     calls this week, the last post-update scenario run and open findings. Read-only."""
     out = {"plans": [], "approvals": [], "denied": [], "findings": [], "smoke": None, "evals": None,
-           "usage": {"days": 7, "by_agent": {}, "top": None}}
+           "usage": {"days": 7, "by_agent": {}, "top": None}, "asks": []}
     try:
         out["smoke"] = json.loads(DB.with_name("smoke.json").read_text())
     except (OSError, ValueError):
@@ -627,6 +630,9 @@ def cmd_summary(args):
         include += " OR source = 'manual'"
     out["approvals"] = q(f"""SELECT at, kind, ref, decision, channel, {source} AS source
                              FROM approvals WHERE {include} ORDER BY at DESC LIMIT 6""")
+    if q("SELECT name FROM sqlite_master WHERE type='table' AND name='asks'"):
+        out["asks"] = q("""SELECT id, created, status FROM asks WHERE status='open' AND expires>?
+                          ORDER BY created DESC LIMIT 8""", time.time())
     out["denied"] = q("""SELECT r.repo AS repo, count(*) AS n FROM calls c JOIN runs r ON r.id = c.run_id
                          WHERE c.decision = 'denied' AND c.at >= ? GROUP BY r.repo ORDER BY n DESC LIMIT 6""", week)
     out["findings"] = q("SELECT id, kind, repo, text, at FROM findings WHERE status = 'open' ORDER BY at DESC LIMIT 8")

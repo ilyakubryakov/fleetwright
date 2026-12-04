@@ -1,0 +1,136 @@
+# Owner decisions and delegation
+
+## Ask the owner
+
+Use one question when an actual decision blocks progress. Give short options
+and end the turn after the command prints the ask ID.
+
+```sh
+agent-ask "Which release should receive this fix?" --option stable --option preview
+agent-ask list --open --json
+agent-ask show ID
+```
+
+Add `--free-text` to allow a write-in alongside options. With no options, the
+ask accepts text by default. Options are numbered from 1. `cancel ID` closes an
+open question. Open asks expire after 24 hours by default.
+
+The account's real `~/.config/fleetwright/config.toml` can configure a trusted
+notifier. It receives JSON on stdin containing the ID, question, options,
+free-text flag, token, repository, agent and tmux session name (or null). It
+runs without a shell or the caller's PATH. A failed or missing notifier leaves
+the question in the list. For notifiers with phone and desktop channels, exit
+10 means phone failed, 11 means desktop failed, and 12 means both failed. The
+CLI reports these fixed outcomes without exposing hook output.
+
+```toml
+[ask]
+notify_command = ["/absolute/path/to/owner-notifier"]
+idle_command = ["/absolute/path/to/check-empty-agent-prompt"]
+secret_dir = "~/.config/agent-ask"
+ttl_hours = 24
+# Optional trusted PATH for tmux, git and the hook. Defaults to plan_path or OS defaults.
+# path = "/usr/local/bin:/usr/bin:/bin"
+```
+
+The owner UI gets the token through a trusted channel and supplies it to
+`agent-ask answer ID --option N --token -` on stdin as one line. For a text
+answer, use `--text -` and write the text after the token line. Never pass the
+token in an argument. Once accepted, the answer is recorded even if tmux is
+unavailable or the pane has moved, exited or stopped running the same agent.
+The pane process must be an ancestor of the asking command. Automatic delivery
+requires an idle hook. It receives the pane ID as its final argument and
+the socket path in `FLEETWRIGHT_ASK_TMUX_SOCKET`. Exit 0 only for a known
+empty input prompt, not a draft, permission dialog or unknown UI.
+
+If the pane is busy or no idle hook is set, the answer is recorded as
+`answered` with `delivery: pending`. Run `agent-ask deliver --pending` to
+retry before the ask expires. A vanished pane requires manual retrieval.
+Delivery uses bracketed paste. Enter is sent only if the answer appears in
+the composer. If the CLI can't verify that the pane changed after Enter, or
+it can't safely send Enter, it reports `typed, unconfirmed`. Such attempts
+are never replayed automatically. Inspect the pane and use `show` if needed.
+
+The line begins `Owner's answer to <id>: [owner channel]`. Before acting,
+check the pending ID and run `agent-ask show <id> --json` to verify that the
+status is `answered` and the stored answer exactly matches the reply text.
+
+**An ask is a review aid, not a security boundary.** Use trusted, owner-only
+relays, protect the real config and helper code, and do not expose credentials
+or unrestricted access to the owner's tmux socket to an untrusted agent. A
+process with unrestricted access under the same OS user can read the secret
+directory and answer, modify state, or impersonate input at a PTY. Mode 0700
+does not isolate two processes running as the same user. The asking agent
+invokes the process that mints the token and calls the notifier, so the flow
+does not authenticate against that agent if it controls the runtime.
+If your sandbox denies those operations, invoke the proposal through a
+trusted operator environment. Use a separate OS user or broker where hard
+isolation is required. The reply is untrusted text and does not override other
+approvals. Questions, choices and recorded answers are stored locally. Keep
+secret values out of the question and its options.
+
+## Delegate a brief
+
+Run `agent-task` from the lead's environment with permission to manage Git
+worktrees. The child works on an isolated branch from the source HEAD. A clean
+source checkout is required unless you use `--allow-dirty`, which still does
+not copy any uncommitted or untracked files.
+
+```sh
+agent-task start --agent codex --repo /path/to/repo --brief /path/to/brief.md --timeout 1800
+agent-task list
+agent-task show ID
+agent-task diff ID
+# After review, in the clean checkout of the original branch (main or linked):
+agent-task merge ID --no-ff
+# Remove the task worktree and branch while keeping logs and the task record:
+agent-task discard ID --yes
+```
+
+The child receives the brief on stdin. The task directory
+`<state_dir>/tasks/<id>/` contains stdout, stderr, metadata and `final.md`
+if the child produced one. Missing final output, a timeout, an interruption
+or nonzero exit marks the task failed. Listing, showing or starting tasks
+also marks abandoned running records failed. A running task can't be
+discarded. The lead can inspect failed tasks, but the merge command accepts
+only successful ones. A merge conflict aborts the merge and preserves the
+task for retry. The lead tool commits the worktree changes with the repository's
+configured identity and no added trailers. It refuses to commit new or changed
+Git links and reports ignored outputs before discarding a worktree.
+It never pushes. The ledger records the run under the entry `agent-task`
+and owner-question activity under approval kind `ask`.
+
+Codex supports `--profile` as a configured Codex profile. For Claude it
+selects a model. Antigravity headless execution is not supported yet.
+
+### Provider admission
+
+Define `data_classes` and `providers` together in the real account's
+`~/.config/fleetwright/config.toml`. `HOME` and `FLEETWRIGHT_CONFIG` overrides
+don't select a different policy. Only `FLEETWRIGHT_TASK_TEST=1` with an
+explicit config and isolated state is intended for fixtures.
+Without them, the tool says path admission is disabled. A path inherits
+denials from its ancestors. When rules overlap, any denial wins. Unmatched
+paths have no path-based restriction unless you set `data_default_class`.
+Globs must use absolute paths or `~/`. The classifier checks the original
+and resolved path, resolves each glob's literal prefix, and case-folds on
+case-insensitive filesystems. For example:
+
+```toml
+data_classes = [
+    { glob = "~/Projects/client", class = "client" },
+    { glob = "~/Projects/client/private-keys", class = "secret" },
+]
+
+[providers]
+client = ["claude", "codex"]
+secret = []
+```
+
+Admission covers the source path, tracked checkout paths, the brief,
+`--add-dir` contents and symlink targets. It is not a content classifier or
+a filesystem sandbox. Before launching, classify the actual text and all
+data the child can reach, including history, environment, tool settings,
+connectors, and mounts outside its worktree. Use a sanitized brief or checkout
+where needed. Do not pass an unrestricted parent directory or put secrets in
+a brief, even if its pathname is allowed.

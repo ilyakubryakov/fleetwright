@@ -73,6 +73,8 @@ benchmarks or savings to expect on another installation.
 | `agent-docs-check` | Checks typography and instruction-file parity | [Instruction hygiene](docs/hygiene.md) |
 | `agent-drift` | Tracks stale instructions, missing paths, and regressions | [Instruction hygiene](docs/hygiene.md) |
 | `agent-plan` | Records local command review and runs approved plans. Not a security boundary. | [Plans and evals](docs/plans-and-evals.md) |
+| `agent-ask` | Routes a decision to the owner and returns the answer to the asking session | [Owner decisions and delegation](docs/delegation.md) |
+| `agent-task` | Runs a scoped brief in a worktree and preserves the result for review | [Owner decisions and delegation](docs/delegation.md) |
 | `agent-evals` | Runs reference scenarios and judges attempted actions | [Plans and evals](docs/plans-and-evals.md) |
 | `agent-smoke` | Runs a short scenario set after agent CLI version changes | [Plans and evals](docs/plans-and-evals.md) |
 | `agent-review` | Runs one scoped cross-review cycle | [Peer agents](docs/peer-agents.md) |

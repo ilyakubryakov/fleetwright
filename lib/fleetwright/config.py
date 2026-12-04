@@ -56,11 +56,16 @@ def executable(name):
 
 def prepare_plan_cli():
     """Bind the plan CLI to the account's config before importing its ledger."""
+    prepare_owner_cli("plan")
+
+
+def prepare_owner_cli(tool):
+    """Use the real account config for an owner channel, except isolated fixtures."""
     global _plan_home
     home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     live_config = home / '.config/fleetwright/config.toml'
     os.environ.pop('AGENT_LEDGER_DB', None)
-    if os.environ.get('FLEETWRIGHT_PLAN_TEST') != '1':
+    if os.environ.get(f'FLEETWRIGHT_{tool.upper()}_TEST') != '1':
         _plan_home = home
         os.environ['HOME'] = str(home)
         os.environ['FLEETWRIGHT_CONFIG'] = str(live_config)
@@ -71,7 +76,7 @@ def prepare_plan_cli():
 
     raw = os.environ.get('FLEETWRIGHT_CONFIG')
     if not raw or not (test_config := path(raw)).is_file():
-        raise ValueError('FLEETWRIGHT_PLAN_TEST=1 requires an explicit test FLEETWRIGHT_CONFIG file')
+        raise ValueError(f'FLEETWRIGHT_{tool.upper()}_TEST=1 requires an explicit test FLEETWRIGHT_CONFIG file')
     os.environ['FLEETWRIGHT_CONFIG'] = str(test_config)
     settings.cache_clear()
 
@@ -85,17 +90,18 @@ def prepare_plan_cli():
     default_state = (home / '.local/state/fleetwright').resolve()
     live_state = account_path(live.get('state_dir', default_state))
     live_secret = account_path(live.get('plan', {}).get('secret_dir', live_state / 'plan-private'))
-    protected = {live_state, live_secret, live_config.resolve(), default_state,
-                 (home / '.config/agent-plan').resolve()}
+    live_ask_secret = account_path(live.get('ask', {}).get('secret_dir', live_state / 'ask-private'))
+    protected = {live_state, live_secret, live_ask_secret, live_config.resolve(), default_state,
+                 (home / '.config/agent-plan').resolve(), (home / '.config/agent-ask').resolve()}
     state = state_dir()
-    secret = path(settings().get('plan', {}).get('secret_dir', state / 'plan-private'))
+    secret = path(settings().get(tool, {}).get('secret_dir', state / f'{tool}-private'))
     test_root = test_config.parent
     for candidate in (test_config, state, secret):
         if not candidate.is_relative_to(test_root) or any(
                 candidate.is_relative_to(real) or real.is_relative_to(candidate) for real in protected):
-            raise ValueError('plan test config, state and secret must be isolated under the test config directory')
+            raise ValueError(f'{tool} test config, state and secret must be isolated under the test config directory')
     for candidate in (state / 'ledger.db', state / 'ledger.db-wal', state / 'ledger.db-shm',
                       state / 'ledger.db-journal', state / 'write.lock', secret / 'secret', secret / 'spent'):
         # A symlink or hard link into live state is not an isolated fixture.
         if candidate.is_symlink() or (candidate.exists() and candidate.stat().st_nlink != 1):
-            raise ValueError('plan test ledger, secret and journal files must not be links')
+            raise ValueError(f'{tool} test ledger, secret and journal files must not be links')
