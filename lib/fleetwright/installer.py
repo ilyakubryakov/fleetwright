@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import plistlib
+import re
 import shlex
 import shutil
 import sqlite3
@@ -14,7 +15,7 @@ if sys.version_info < (3, 11):
     sys.exit('Missing: Python 3.11+.')
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fleetwright.config import DEFAULT_AGENTS, agents, config_path, path, state_dir
+from fleetwright.config import DEFAULT_AGENTS, agents, config_path, path, settings, state_dir
 from fleetwright.files import atomic_write, initialize_cli
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -103,11 +104,35 @@ def schedule():
             yield label, files, {root / 'timers.target.wants' / timer.name: timer}
 
 
+def tool_targets(prefix, options, *, uninstall):
+    tools = {item.name: item for item in (ROOT / 'bin').iterdir() if item.is_file()}
+    skipped = options.get('skip_tools', [])
+    if not isinstance(skipped, list) or any(not isinstance(tool, str) or tool not in tools for tool in skipped):
+        raise ValueError('install.skip_tools must list existing Fleetwright tool names')
+    aliases = options.get('aliases', {})
+    if not isinstance(aliases, dict):
+        raise ValueError('install.aliases must map alias names to Fleetwright tool names')
+    names = {name.casefold() for name in tools}
+    for alias, target in aliases.items():
+        if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', alias) or alias.casefold() in names
+                or not isinstance(target, str) or target not in tools):
+            raise ValueError(f'invalid install alias {alias!r}: use a new command name and an existing tool name')
+        names.add(alias.casefold())
+    targets = {prefix / 'bin' / name: tool for name, tool in tools.items() if uninstall or name not in skipped}
+    targets.update({prefix / 'bin' / alias: tools[target] for alias, target in aliases.items()})
+    return targets
+
+
 def manage(args):
-    targets = {args.prefix / 'bin' / item.name: item for item in (ROOT / 'bin').iterdir() if item.is_file()}
+    options = settings().get('install', {})
+    if not isinstance(options, dict) or not isinstance(options.get('schedule', True), bool):
+        raise ValueError('install configuration must be a table with a boolean schedule option')
+    enable_jobs = not args.uninstall and options.get('schedule', True)
+    targets = tool_targets(args.prefix, options, uninstall=args.uninstall)
     jobs = list(schedule())
-    for _, _, links in jobs:
-        targets.update(links)
+    if enable_jobs:
+        for _, _, links in jobs:
+            targets.update(links)
     if not args.uninstall:
         for link, target in list(targets.items()):
             if (link.exists() or link.is_symlink()) and not linked_to(link, target):
@@ -117,31 +142,35 @@ def manage(args):
                     del targets[link]
                     continue
                 raise ValueError(f'not replacing existing {link}')
-        for label, files, _ in jobs:
-            for file in files:
-                if (file.exists() or file.is_symlink()) and not file_owned(file, label):
-                    raise ValueError(f'not replacing existing {file}')
-    changed_jobs, removed_jobs = [], []
+        if enable_jobs:
+            for label, files, _ in jobs:
+                for file in files:
+                    if (file.exists() or file.is_symlink()) and not file_owned(file, label):
+                        raise ValueError(f'not replacing existing {file}')
+    changed_jobs, removed_units = set(), []
     for label, files, links in jobs:
-        changed = False
+        if not enable_jobs:
+            owned = [file for file in files if file_owned(file, label)]
+            for link, target in links.items():
+                if target in owned and linked_to(link, target):
+                    print(f'Remove link {link}')
+                    if not args.dry_run:
+                        link.unlink()
+            for file in owned:
+                print(f'Remove {file}')
+                if not args.dry_run:
+                    if sys.platform == 'darwin':
+                        control('launchctl', 'bootout', f'gui/{os.getuid()}', str(file))
+                    file.unlink()
+                removed_units.append(file.name)
+            continue
         for file, content in files.items():
-            if args.uninstall:
-                if file_owned(file, label):
-                    print(f'Remove {file}')
-                    if not args.dry_run:
-                        if sys.platform == 'darwin':
-                            control('launchctl', 'bootout', f'gui/{os.getuid()}', str(file))
-                        file.unlink()
-                    changed = True
-            else:
-                print(f'Install job {file}')
-                data = content.encode() if isinstance(content, str) else content
-                if not file.exists() or file.read_bytes() != data:
-                    if not args.dry_run:
-                        atomic_write(file, data, mode=0o644)
-                    changed = True
-        if changed:
-            (removed_jobs if args.uninstall else changed_jobs).append(label)
+            print(f'Install job {file}')
+            data = content.encode() if isinstance(content, str) else content
+            if not file.exists() or file.read_bytes() != data:
+                if not args.dry_run:
+                    atomic_write(file, data, mode=0o644)
+                changed_jobs.add(label)
     for link, target in targets.items():
         if args.uninstall:
             if linked_to(link, target):
@@ -161,17 +190,17 @@ def manage(args):
                          mode=0o600, parent_mode=0o700)
     if args.dry_run:
         return
-    if sys.platform == 'linux' and jobs:
-        for label in removed_jobs:
-            control('systemctl', '--user', 'stop', label + '.timer', label + '.service')
+    if sys.platform == 'linux' and (enable_jobs or removed_units):
+        if removed_units:
+            control('systemctl', '--user', 'stop', *removed_units)
         if control('systemctl', '--user', 'daemon-reload'):
-            if not args.uninstall:
+            if enable_jobs:
                 activated = control('systemctl', '--user', 'start', *(label + '.timer' for label, _, _ in jobs))
                 if not activated:
                     print('Timers are installed but could not start. See docs/install.md.', file=sys.stderr)
-        elif not args.uninstall:
+        elif enable_jobs:
             print('Timers are installed but the systemd user manager is unavailable.', file=sys.stderr)
-    elif sys.platform == 'darwin' and not args.uninstall:
+    elif sys.platform == 'darwin' and enable_jobs:
         domain = f'gui/{os.getuid()}'
         logs = state_dir() / 'logs'
         logs.mkdir(parents=True, mode=0o700, exist_ok=True)

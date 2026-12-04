@@ -91,6 +91,26 @@ class AgentLedger(unittest.TestCase):
         self.run_tool("approval", "record", "release", "sample", "reviewed", "operator", "terminal")
         self.assertEqual(self.rows("SELECT source FROM approvals ORDER BY at"), [(None,), ("manual",)])
 
+    def test_plan_only_summary_filters_before_limiting_approvals(self):
+        self.run_tool("import")
+        # A legacy writer can still insert a plan approval by its named columns.
+        with closing(sqlite3.connect(self.env["AGENT_LEDGER_DB"])) as db, db:
+            db.execute("INSERT INTO approvals (at, kind, ref, decision, by, channel) "
+                       "VALUES (0, 'plan', 'old', 'approved', 'owner', 'terminal')")
+            db.executemany("INSERT INTO approvals (at, kind, ref, source) VALUES (?, 'release', ?, 'manual')",
+                           [(i + 1, str(i)) for i in range(6)])
+        summary = json.loads(self.run_tool("summary").stdout)
+        self.assertEqual([row["kind"] for row in summary["approvals"]], ["release"] * 6)
+        Path(self.env["FLEETWRIGHT_CONFIG"]).write_text("[ledger]\nsummary_plan_only = true\n")
+        summary = json.loads(self.run_tool("summary").stdout)
+        self.assertEqual(summary["approvals"], [{"at": 0.0, "kind": "plan", "ref": "old",
+                         "decision": "approved", "channel": "terminal", "source": "unknown"}])
+
+    def test_import_status_for_existing_schedulers(self):
+        self.assertEqual(json.loads(self.run_tool("import").stdout), {"claude_calls": 0, "codex_calls": 0})
+        self.env["AGENT_LEDGER_DB"] = str(self.root / "state")
+        self.assertEqual(self.run_tool("import", check=False).returncode, 1)
+
     def claude_usage(self, msg, tokens, tool="t1", session="s1"):
         entry = self.claude_turn(tool, "uptime", "ok", ts=datetime.now(timezone.utc).isoformat())[0]
         entry["sessionId"] = session

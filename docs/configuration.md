@@ -14,11 +14,13 @@ prefer absolute paths for scheduled jobs. See the fully commented
 | `state_dir` | `${XDG_STATE_HOME:-$HOME/.local/state}/fleetwright`. Ledger, search index and caches. |
 | `employer_groups`, `excluded_project_dirs` | No groups skipped by default. Discovery skips `archive`, `node_modules`, hidden directories and the configured vault. |
 | `agents`, `default_agent` | Built-in CLI IDs by default. Set an ID to an executable name or path. The default is the first installed agent unless set. |
-| `embedding` | Omit for keyword search. Set `endpoint` to enable it. Override `model`, `dims`, `api`, `key_env`, or `query_prefix` if needed. |
+| `embedding`, `search` | Omit for keyword search. See [search](search.md) for ranking, embedding and local integration options. |
 | `local_models`, `budget` | Empty. Named model listing endpoints, optional signed-in Codex quota reads, and an external quota adapter. |
-| `plan_scope_repos`, `smoke_suites` | Empty. Explicitly opt individual repositories or eval files into these features. |
+| `plan`, `evals`, `smoke`, `smoke_suites` | Local approval, rehearsal and smoke options. See [plans and evals](plans-and-evals.md). |
 | `plan_path` | The proposing process's PATH. Override with a colon-separated string for command plans. |
-| `hygiene` | Empty. Opt in to instruction typography checks and replacements. |
+| `hygiene`, `drift` | Optional typography checks and local drift conventions. See [hygiene](hygiene.md). |
+| `ledger` | Optional [summary compatibility](ledger.md) settings. |
+| `install` | Optional aliases, tool selection and scheduler controls. See [install](install.md). |
 
 `agents` replaces the launcher's default list if provided. Claude and Codex
 have special prompt and diagnostic adapters. Generic IDs get a positional
@@ -32,7 +34,8 @@ directories under their respective homes. Fleetwright respects
 `AGENT_LEDGER_DB` for migration or tests.
 
 Do not store keys in the TOML. Embedding and model endpoint settings can
-name an environment variable that contains a bearer token. Scheduled jobs
+name an environment variable that contains a bearer token. Local model
+probes can also reference a private key file. Scheduled jobs
 do not copy arbitrary shell secrets into their definitions. Use authenticated
 endpoints only from an environment in which you intentionally supply the key.
 

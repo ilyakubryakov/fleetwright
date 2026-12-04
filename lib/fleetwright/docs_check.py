@@ -5,6 +5,7 @@ import json
 import re
 import stat
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 HOME = Path.home()
@@ -32,6 +33,15 @@ def instruction_files(repo):
     return found
 
 
+@dataclass(frozen=True)
+class StylePolicy:
+    chars: frozenset[str]
+    replacements: dict[str, str]
+    scan_fenced_code: bool
+    normalize_pairs: bool
+    move_leading_chars: frozenset[str]
+
+
 def style_policy():
     hygiene = settings().get("hygiene", {})
     if not isinstance(hygiene, dict):
@@ -45,36 +55,64 @@ def style_policy():
         for key, value in replacements.items()
     ):
         raise ValueError("hygiene.replacements maps forbidden characters to allowed text on one line")
-    return set(chars), replacements
+    scan_fenced = hygiene.get("scan_fenced_code", False)
+    normalize_pairs = hygiene.get("normalize_pairs", False)
+    if not isinstance(scan_fenced, bool) or not isinstance(normalize_pairs, bool):
+        raise ValueError("hygiene.scan_fenced_code and hygiene.normalize_pairs must be booleans")
+    move = hygiene.get("move_leading_chars", [])
+    if not isinstance(move, list) or not all(isinstance(c, str) and c in replacements for c in move):
+        raise ValueError("hygiene.move_leading_chars must be a list of characters with replacements")
+    return StylePolicy(frozenset(chars), replacements, scan_fenced, normalize_pairs, frozenset(move))
 
 
-def style_findings(path, fix, chars, replacements):
-    if not chars:
+def style_findings(path, fix, policy):
+    if not policy.chars:
         return []
     with path.open(encoding="utf-8", newline="") as handle:
-        lines = handle.readlines()
-    hits, fixed, fence = [], 0, None
+        lines = handle.read().splitlines(keepends=True) if policy.scan_fenced_code else handle.readlines()
+    scanned, fenced, fence = [], set(), None
     for i, line in enumerate(lines):
         was = fence
-        # Also recognize fences nested in blockquotes and list items.
-        marker = line.lstrip(" \t")
-        while prefix := re.match(r"(?:>[ \t]*|(?:[-+*]|\d+[.)])[ \t]+)", marker):
-            marker = marker[prefix.end():].lstrip(" \t")
+        marker = line
+        if not policy.scan_fenced_code:
+            # Also recognize fences nested in blockquotes and list items.
+            marker = line.lstrip(" \t")
+            while prefix := re.match(r"(?:>[ \t]*|(?:[-+*]|\d+[.)])[ \t]+)", marker):
+                marker = marker[prefix.end():].lstrip(" \t")
         fence = fence_state(marker, fence)
-        if was is not None or fence is not None:
-            continue
-        if fix and any(c in replacements for c in line):
-            line = lines[i] = "".join(replacements.get(c, c) for c in line)
-            fixed += 1
-        if any(c in chars for c in line):
-            hits.append((i + 1, line))
+        if policy.scan_fenced_code or (was is None and fence is None):
+            scanned.append(i)
+        if fence is not None:
+            fenced.add(i)
     findings = []
+    fixed = [i for i in scanned if fix and any(c in policy.replacements for c in lines[i])]
     if fixed:
+        if policy.move_leading_chars:
+            move_leading(lines, fixed, set(scanned), fenced, policy)
+        table = str.maketrans(policy.replacements)
+        for i in fixed:
+            lines[i] = lines[i].translate(table)
         with path.open("w", encoding="utf-8", newline="") as handle:
             handle.writelines(lines)
-        findings.append({"check": "style", "file": str(path), "fixed": fixed})
+        findings.append({"check": "style", "file": str(path), "fixed": len(fixed)})
+    hits = [(i + 1, lines[i]) for i in scanned if any(c in policy.chars for c in lines[i])]
     return findings + [{"check": "style", "file": f"{path}:{n}", "text": line.strip()[:100]} for n, line in hits[:5]] + (
         [{"check": "style", "file": str(path), "text": f"... {len(hits) - 5} more lines"}] if len(hits) > 5 else [])
+
+
+def move_leading(lines, fixed, scanned, fenced, policy):
+    """Keep mapped punctuation from creating Markdown list items at line starts."""
+    for i in fixed:
+        line = lines[i]
+        stripped = line.lstrip(" \t")
+        if not i or i in fenced or stripped[:1] not in policy.move_leading_chars:
+            continue
+        indent = line[:len(line) - len(stripped)]
+        lines[i] = indent + stripped[1:].lstrip(" ")
+        previous = lines[i - 1]
+        body = previous.rstrip("\r\n")
+        if i - 1 in scanned and body.strip() and not body.lstrip().startswith(("```", "~~~", "#")):
+            lines[i - 1] = body + " " + policy.replacements[stripped[0]] + previous[len(body):]
 
 
 def fence_state(line, fence):
@@ -91,19 +129,23 @@ def fence_state(line, fence):
     return fence
 
 
-def normalize(text):
+def normalize(text, replacements):
+    if replacements:
+        text = text.translate(str.maketrans(replacements))
     for pattern, replacement in AGENT_WORDS:
         text = re.sub(pattern, replacement, text)
     return [line.rstrip() for line in text.splitlines() if line.strip()]
 
 
-def pair_findings(claude, agents):
+def pair_findings(claude, agents, policy):
     has_claude = path_is(claude, stat.S_ISREG)
     has_agents = path_is(agents, stat.S_ISREG)
     if not (has_claude and has_agents):
         return [] if not (has_claude or has_agents) else [
             {"check": "pair", "file": str(claude if has_claude else agents), "text": "the other file is missing"}]
-    left, right = normalize(claude.read_text()), normalize(agents.read_text())
+    replacements = policy.replacements if policy.normalize_pairs else {}
+    left = normalize(claude.read_text(encoding="utf-8"), replacements)
+    right = normalize(agents.read_text(encoding="utf-8"), replacements)
     def headings(lines):
         found, fence = [], None
         for line in lines:
@@ -135,7 +177,7 @@ def main():
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        chars, replacements = style_policy()
+        policy = style_policy()
         if args.fix_style and not args.repos:
             sys.exit("agent-docs-check: --fix-style rewrites files; name the repos explicitly")
         repos = args.repos or agent_folders(projects_root())
@@ -145,13 +187,13 @@ def main():
         findings = []
         for repo in repos:
             for path in instruction_files(repo):
-                findings += style_findings(path, args.fix_style, chars, replacements)
-            findings += pair_findings(repo / "CLAUDE.md", repo / "AGENTS.md")
+                findings += style_findings(path, args.fix_style, policy)
+            findings += pair_findings(repo / "CLAUDE.md", repo / "AGENTS.md", policy)
         if not args.repos:
             for path in (HOME / name for name in GLOBAL_DOCS):
                 if path_is(path, stat.S_ISREG):
-                    findings += style_findings(path, args.fix_style, chars, replacements)
-    except OSError as error:
+                    findings += style_findings(path, args.fix_style, policy)
+    except (OSError, ValueError) as error:
         print(f"agent-docs-check: cannot scan instructions: {error}", file=sys.stderr)
         sys.exit(2)
     problems = [f for f in findings if "fixed" not in f and f["check"] != "info"]

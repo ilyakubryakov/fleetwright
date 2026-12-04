@@ -20,9 +20,11 @@ from pathlib import Path
 
 from . import ledger as L
 from .config import path as config_path, settings, state_dir
+from .hooks import command_argv, deliver
 
 REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-SECRET_FILE = state_dir() / "plan-private" / "secret"
+OPTIONS = settings().get("plan", {})
+SECRET_FILE = config_path(OPTIONS.get("secret_dir", state_dir() / "plan-private")) / "secret"
 SNAPSHOT_LIMIT = 200 * 1024 * 1024
 FALLBACK_DEPS = frozenset({".venv", "venv", "node_modules", "target", "vendor", ".tox", ".nox"})
 CODE_TTL = 2 * 3600
@@ -30,7 +32,7 @@ RUN_TTL = 3600
 STEP_TIMEOUT = 600
 MAX_STEPS = 20
 MAX_TRIES = 3
-SCOPE_REPOS = settings().get("plan_scope_repos", {})
+SCOPE_REPOS = OPTIONS.get("scope_repos", settings().get("plan_scope_repos", {}))
 MESSAGE_LIMIT = 3800
 PATH_LIMIT = 8192
 OUTPUT_LIMIT = 20000
@@ -63,7 +65,7 @@ def spent_entry(plan_id, approval):
 
 
 def spent_file():
-    return SECRET_FILE.parent / "spent"
+    return SECRET_FILE.resolve().parent / "spent"
 
 
 def is_spent(plan_id, approval):
@@ -137,11 +139,14 @@ def snapshot_paths(root):
     yield from walk_files(root, excluded, FALLBACK_DEPS)
 
 
-def repo_state(repo):
+def repo_state(repo, *, full_tree=False):
     """Fingerprint selected working-tree files and link names, not an execution environment."""
     digest = hashlib.sha256()
     root = Path(repo).resolve()
-    paths = set(snapshot_paths(root))
+    def excluded(relative):
+        return relative.parts[0] in (".git", "history") or "__pycache__" in relative.parts
+
+    paths = set(walk_files(root, excluded) if full_tree else snapshot_paths(root))
     git_dir = root / ".git"
     if not git_dir.is_symlink() and git_dir.is_dir():
         paths.add(git_dir / "config")
@@ -162,6 +167,12 @@ def repo_state(repo):
         local = path.relative_to(root)
         relative = os.fsencode(local)
         if stat.S_ISLNK(mode):
+            if full_tree:
+                target = path.resolve()
+                if (not path.exists() or not target.is_relative_to(root) or
+                        (target != root and excluded(target.relative_to(root)))):
+                    raise ValueError(f"snapshot link resolves outside the reviewed tree: {local}")
+                digest.update(b"T\0" + os.fsencode(target.relative_to(root)) + b"\0")
             digest.update(b"L\0" + relative + b"\0" + os.fsencode(os.readlink(path)) + b"\0")
         elif stat.S_ISREG(mode):
             content = hashlib.sha256()
@@ -180,6 +191,17 @@ def repo_state(repo):
         raise ValueError("the repository fingerprint covers zero working-tree files; "
                          "add a snapshot-eligible file and propose again")
     return digest.hexdigest()
+
+
+def fingerprint(plan):
+    return repo_state(plan["repo"], full_tree=True) if plan.get("snapshot") == "full-tree" else repo_state(plan["repo"])
+
+
+def snapshot_unchanged(plan, state):
+    try:
+        return fingerprint(plan) == state["repo_state"]
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def clean_env(repo, command_path):
@@ -260,10 +282,17 @@ def validate(plan, *, recorded=False):
             single_line(command, "irreversible command", required=True)
         if type(plan.get("ttl_hours", 8)) is not int or not 0 < plan.get("ttl_hours", 8) <= 24:
             raise ValueError("ttl_hours is 1..24")
-        plan.pop("path", None)
+        if not recorded:
+            plan.pop("path", None)
+            plan.pop("snapshot", None)
     else:
         if not recorded:
             plan["path"] = settings().get("plan_path", os.environ.get("PATH", os.defpath))
+            plan.pop("snapshot", None)
+            if OPTIONS.get("snapshot", "selected") == "full-tree":
+                plan["snapshot"] = "full-tree"
+            elif OPTIONS.get("snapshot", "selected") != "selected":
+                raise ValueError("plan.snapshot must be selected or full-tree")
         elif "path" not in plan:
             raise ValueError("no PATH was recorded; propose the plan again")
         single_line(plan["path"], "PATH")
@@ -304,35 +333,40 @@ def load(db, plan_id):
                   "approved_at": row[5], "created": row[6], "approval_mac": extra[0], "repo_state": extra[1]}
 
 
+def message(key, default, **fields):
+    return OPTIONS.get("messages", {}).get(key, default).format(**fields)
+
+
 def describe(plan, plan_id, state=None, code=None, *, include_path=True):
-    lines = [f"Approval code: {code} (expires in 2 hours)"] if code else []
-    lines += [f"Plan {plan_id}: {plan['title']}", f"Directory: {plan['repo']}",
-              f"Agent: {plan['agent']}  Production: {plan['prod']}"]
+    lines = [message("code", "Approval code: {code} (expires in 2 hours)", code=code)] if code else []
+    lines += [message("title", "Plan {id}: {title}", id=plan_id, title=plan["title"]),
+              message("directory", "Directory: {repo}", repo=plan["repo"]),
+              message("agent", "Agent: {agent}  Production: {prod}", agent=plan["agent"], prod=plan["prod"])]
     if plan.get("why"):
         lines.append(plan["why"])
     if plan.get("kind") == "scope":
-        lines.append(f"Autonomous for {plan.get('ttl_hours', 8)} hours after approval. Steps:")
+        lines.append(message("scope", "Autonomous for {hours} hours after approval. Steps:", hours=plan.get("ttl_hours", 8)))
         lines += [f"{n}. {step['title']}" for n, step in enumerate(plan["steps"], 1)]
-        lines.append("Allowed commands:")
+        lines.append(message("allowed", "Allowed commands:"))
         lines += [f"  {pattern}" for pattern in plan["allow"]]
         if plan.get("irreversible"):
-            lines.append("Approved irreversible commands:")
+            lines.append(message("irreversible_commands", "Approved irreversible commands:"))
             lines += [f"  {pattern}" for pattern in plan["irreversible"]]
         if state:
-            lines.append(f"Status: {state['status']}")
+            lines.append(message("status", "Status: {status}", status=state["status"]))
         return "\n".join(lines)
     for n, step in enumerate(plan["steps"], 1):
         flags = [step.get("risk", "medium")]
         if step.get("reversible") is False:
-            flags.append("irreversible")
+            flags.append(message("irreversible", "irreversible"))
         lines.append(f"{n}. {step.get('title') or step['command'][:60]} [{', '.join(flags)}]")
         lines.append(f"   $ {step['command']}")
         if step.get("verify"):
-            lines.append(f"   verify: {step['verify']}")
+            lines.append(f"   {message('verify', 'verify')}: {step['verify']}")
         if step.get("rollback"):
-            lines.append(f"   rollback: {step['rollback']}")
+            lines.append(f"   {message('rollback', 'rollback')}: {step['rollback']}")
     if state:
-        lines.append(f"Status: {state['status']}")
+        lines.append(message("status", "Status: {status}", status=state["status"]))
     if include_path:
         lines += ["", describe_path(plan.get("path"))]
     return "\n".join(lines)
@@ -360,13 +394,24 @@ def notify_terminal(plan, plan_id, code):
         return False
 
 
+def notify(plan, plan_id, code, command):
+    if not command:
+        return notify_terminal(plan, plan_id, code)
+    return deliver(command, {"id": plan_id, "code": code, "plan": plan,
+                             "text": safe_display(describe(plan, plan_id, code=code, include_path=False))},
+                   timeout=65)
+
+
 def cmd_propose(args):
+    if OPTIONS.get("require_notify", False) and not args.notify:
+        sys.exit("agent-plan: use --notify")
+    notifier = command_argv(OPTIONS.get("notify_command", []), "plan.notify_command")
     raw = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
     try:
         plan = validate(json.loads(raw))
     except (ValueError, json.JSONDecodeError) as error:
         sys.exit(f"agent-plan: {error}")
-    fingerprint = "scope" if plan.get("kind") == "scope" else repo_state(plan["repo"])
+    snapshot = "scope" if plan.get("kind") == "scope" else fingerprint(plan)
     lock = L.writer_lock()
     db = connect()
     plan_id = f"{re.sub(r'[^a-z0-9]', '', plan['agent'].lower())[:12]}-{time.strftime('%m%d-%H%M%S')}-{secrets.token_hex(2)}"
@@ -376,7 +421,7 @@ def cmd_propose(args):
                   VALUES (?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, ?, ?)""",
                (plan_id, plan["agent"], plan["repo"], plan["title"], now, now, canonical(plan),
                 json.dumps(plan, ensure_ascii=False), code_hash(plan_id, canonical(plan), code), int(plan["prod"]),
-                fingerprint))
+                snapshot))
     for n, step in enumerate(plan["steps"], 1):
         command = step["title"] if plan.get("kind") == "scope" else step["command"]
         db.execute("INSERT INTO plan_steps (plan_id, n, command, hash, status) VALUES (?, ?, ?, ?, 'proposed')",
@@ -384,7 +429,7 @@ def cmd_propose(args):
     db.commit()
     db.close()
     lock.close()
-    print(json.dumps({"id": plan_id, "code_sent": notify_terminal(plan, plan_id, code) if args.notify else False}))
+    print(json.dumps({"id": plan_id, "code_sent": notify(plan, plan_id, code, notifier) if args.notify else False}))
 
 
 def cmd_show(args):
@@ -444,7 +489,7 @@ def cmd_approve(args):
         sys.exit("agent-plan: no such step")
     now = time.time()
     # A scope plan is carried out by the agent itself, who edits the repository: no fingerprint.
-    state_now = "scope" if plan.get("kind") == "scope" else repo_state(plan["repo"])
+    state_now = "scope" if plan.get("kind") == "scope" else fingerprint(plan)
     if plan.get("kind") != "scope" and state_now != state["repo_state"]:
         # The owner approves the scripts as they were when the plan was shown to them.
         sys.exit("agent-plan: the repository changed after the plan was proposed; propose again")
@@ -532,7 +577,7 @@ def cmd_run(args):
         sys.exit("agent-plan: the approval record is not signed by agent-plan; nothing runs")
     if "path" not in plan:
         sys.exit("agent-plan: no PATH was recorded; propose the plan again")
-    if repo_state(plan["repo"]) != state["repo_state"]:
+    if fingerprint(plan) != state["repo_state"]:
         sys.exit("agent-plan: the repository changed since approval (scripts the plan runs may differ); propose again")
     if time.time() - (state["approved_at"] or 0) > RUN_TTL:
         db.execute("UPDATE plans SET status='expired', updated=? WHERE id=?", (time.time(), args.id))
@@ -567,14 +612,22 @@ def cmd_run(args):
 
 
 def execute(db, plan_id, plan, state, report, bash):
+    recheck = OPTIONS.get("recheck_snapshot", False)
     for n in state["approved_steps"]:
         step = plan["steps"][n - 1]
+        if recheck and not snapshot_unchanged(plan, state):
+            report.append({"n": n, "title": step.get("title", ""), "exit": None, "verify_exit": None,
+                           "seconds": 0, "output": "the repository changed during the run; stopped", "verify_output": ""})
+            return "failed"
         db.execute("UPDATE plan_steps SET status='running', started=? WHERE plan_id=? AND n=?", (time.time(), plan_id, n))
         db.commit()
         code, output, seconds = run_shell(step["command"], plan["repo"], bash, plan["path"])
         verify_code, verify_output = 0, ""
         if code == 0 and step.get("verify"):
-            verify_code, verify_output, _ = run_shell(step["verify"], plan["repo"], bash, plan["path"])
+            if recheck and not snapshot_unchanged(plan, state):
+                verify_code, verify_output = 1, "the repository changed during the step; check not run"
+            else:
+                verify_code, verify_output, _ = run_shell(step["verify"], plan["repo"], bash, plan["path"])
         ok = code == 0 and verify_code == 0
         db.execute("UPDATE plan_steps SET status=?, ended=?, output=?, verify=? WHERE plan_id=? AND n=?",
                    ("done" if ok else "failed", time.time(), f"exit {code}\n{output}",
@@ -667,15 +720,19 @@ def main():
     parser = argparse.ArgumentParser(usage=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("propose"); p.add_argument("file")
-    p.add_argument("--notify", action="store_true", help="print the proposal and code on the caller's terminal")
+    p.add_argument("--notify", action="store_true", help="send the proposal and code to the configured destination")
     p.set_defaults(func=cmd_propose)
     p = sub.add_parser("show"); p.add_argument("id"); p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_show)
-    p = sub.add_parser("approve"); p.add_argument("id"); p.add_argument("--code")
-    p.add_argument("--channel", default="terminal"); p.add_argument("--steps")
+    p = sub.add_parser("approve"); p.add_argument("id")
+    p.add_argument("--code", required=OPTIONS.get("require_code", False))
+    channels = OPTIONS.get("allowed_channels")
+    p.add_argument("--channel", choices=channels, required=channels is not None, default="terminal")
+    p.add_argument("--steps")
     p.set_defaults(func=cmd_approve)
     p = sub.add_parser("reject"); p.add_argument("id"); p.add_argument("--channel"); p.add_argument("--note")
     p.add_argument("--code", help="'-' reads it from stdin; then only a proposed plan with that code")
-    p.add_argument("--by", default=None, choices=["owner", "local-cli"]); p.set_defaults(func=cmd_reject)
+    p.add_argument("--by", default=None, choices=OPTIONS.get("allowed_reject_actors", ["owner", "local-cli"]))
+    p.set_defaults(func=cmd_reject)
     p = sub.add_parser("run"); p.add_argument("id"); p.set_defaults(func=cmd_run)
     p = sub.add_parser("list"); p.add_argument("--open", action="store_true"); p.set_defaults(func=cmd_list)
     p = sub.add_parser("allows"); p.add_argument("--repo", required=True); p.add_argument("--command", required=True)

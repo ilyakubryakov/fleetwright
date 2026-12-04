@@ -4,6 +4,7 @@ from __future__ import annotations
 import array
 import contextlib
 import fcntl
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -15,14 +16,17 @@ import shutil
 
 from . import search_privacy as secrets
 from .config import path as config_path, projects_root, settings, state_dir, vault_path
+from .hooks import is_busy
 import sqlite3
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-STATE = state_dir() / 'search'
+SEARCH = settings().get('search', {})
+STATE = config_path(SEARCH.get('state_dir', state_dir() / 'search'))
 EMBEDDING = settings().get('embedding', {})
 API = EMBEDDING.get('api', 'ollama')
 DEFAULT_MODEL = 'text-embedding-3-small' if API == 'openai' else 'qwen3-embedding:0.6b'
@@ -116,10 +120,21 @@ def _luhn(digits):
     return total % 10 == 0
 
 
+def credential_options():
+    options = []
+    for key in ('credential_terms', 'credential_reference_patterns'):
+        values = SEARCH.get(key, [])
+        if not isinstance(values, list) or not all(isinstance(value, str) and value for value in values):
+            raise ValueError(f'search.{key} must be an array of nonempty strings')
+        options.append(tuple(values))
+    return tuple(options)
+
+
 def sensitive(text):
     """True when a chunk holds a credential value, an IBAN or a card number."""
     plain = re.sub(r'[*`#>~]', ' ', text)
-    if secrets.SEARCH_ASSIGNMENT.search(plain) or secrets.SEARCH_TABLE_ROW.search(plain) or secrets.SEARCH_CLI_SECRET.search(plain):
+    assignment, table_row = secrets.configurable_filters(*credential_options())
+    if assignment.search(plain) or table_row.search(plain) or secrets.SEARCH_CLI_SECRET.search(plain):
         return True
     for match in IBAN.finditer(text):
         compact = match.group(0).replace(' ', '')
@@ -139,6 +154,7 @@ def drop_secret_tables(text):
     values can land in different chunks; the decision is made for the whole table.
     Line numbers stay as they were. Returns (text, number of tables dropped).
     """
+    _, table_row = secrets.configurable_filters(*credential_options())
     lines, dropped, start = text.split('\n'), 0, None
     for i in range(len(lines) + 1):
         in_table = i < len(lines) and '|' in lines[i]
@@ -146,7 +162,7 @@ def drop_secret_tables(text):
             start = i
         elif not in_table and start is not None:
             block = '\n'.join(lines[start:i])
-            if secrets.SEARCH_TABLE_ROW.search(re.sub(r'[*`#>~]', ' ', block)):
+            if table_row.search(re.sub(r'[*`#>~]', ' ', block)):
                 lines[start:i] = [''] * (i - start)
                 dropped += 1
             start = None
@@ -263,15 +279,39 @@ def chunk(text, kind='md'):
     return out
 
 
-def lower_priority():
+class BusyWatch:
+    """Recheck a configured command during index work without spawning per file."""
+
+    def __init__(self, command):
+        self.command = command
+        self.checked = float('-inf')
+        self.active = False
+
+    def __call__(self):
+        if self.command == []:
+            return False
+        if time.monotonic() - self.checked >= 0.25:
+            self.active = is_busy(self.command)
+            self.checked = time.monotonic()
+        return self.active
+
+
+def lower_priority(idle_io=False):
     with contextlib.suppress(OSError):
         os.nice(19 - os.nice(0))
+    if idle_io and sys.platform == 'linux':
+        try:
+            subprocess.run(['ionice', '-c', '3', '-p', str(os.getpid())], check=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            print('Could not set idle I/O priority with ionice.', file=sys.stderr)
 
 
 class Embedder:
     """Small Ollama or OpenAI-compatible client with optional bearer auth."""
 
-    def __init__(self, endpoint, model, dims, api='ollama', key_env=None, timeout=15):
+    def __init__(self, endpoint, model, dims, api='ollama', key_env=None, timeout=15,
+                 unload_after_index=False):
         if api not in {'ollama', 'openai'} or not model or type(dims) is not int or dims < 1:
             raise ValueError('Embedding requires api=ollama or openai, a model and positive dims')
         route = '/api/embed' if api == 'ollama' else '/embeddings'
@@ -282,6 +322,7 @@ class Embedder:
             raise ValueError('The embedding endpoint must use HTTP or HTTPS')
         self.model, self.dims, self.api, self.timeout = model, dims, api, timeout
         self.key = os.environ.get(key_env) if key_env else None
+        self.unload_after_index = unload_after_index
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def busy(self):
@@ -298,16 +339,24 @@ class Embedder:
         except (OSError, ValueError, AttributeError, TypeError):
             return False
 
-    def embed(self, texts, keep_alive='30s'):
-        payload = {'model': self.model, 'input': list(texts), 'dimensions': self.dims}
-        if self.api == 'ollama':
-            payload.update(truncate=True, keep_alive=keep_alive)
+    def _post(self, payload, timeout):
         request = urllib.request.Request(self.url, data=json.dumps(payload).encode(),
                                          headers={'Content-Type': 'application/json'})
         if self.key:
             request.add_unredirected_header('Authorization', 'Bearer ' + self.key)
-        with self.opener.open(request, timeout=self.timeout) as response:
-            data = json.loads(response.read())
+        with self.opener.open(request, timeout=timeout) as response:
+            return json.loads(response.read())
+
+    def unload(self):
+        if self.api == 'ollama' and self.unload_after_index:
+            with contextlib.suppress(OSError, ValueError):
+                self._post({'model': self.model, 'input': [], 'keep_alive': 0}, timeout=15)
+
+    def embed(self, texts, keep_alive='30s'):
+        payload = {'model': self.model, 'input': list(texts), 'dimensions': self.dims}
+        if self.api == 'ollama':
+            payload.update(truncate=True, keep_alive=keep_alive)
+        data = self._post(payload, self.timeout)
         try:
             if self.api == 'ollama':
                 vectors = data['embeddings']
@@ -328,7 +377,8 @@ class Embedder:
 def configured_embedder(timeout=15):
     if not EMBEDDING.get('endpoint'):
         return None
-    return Embedder(EMBEDDING['endpoint'], MODEL, DIMS, API, EMBEDDING.get('key_env'), timeout)
+    return Embedder(EMBEDDING['endpoint'], MODEL, DIMS, API, EMBEDDING.get('key_env'), timeout,
+                    unload_after_index=EMBEDDING.get('unload_after_index', False))
 
 
 def _is_timeout(error):
@@ -446,8 +496,12 @@ def _sha(data):
 # --- indexing ------------------------------------------------------------------
 
 def index_signature():
-    return json.dumps([SCHEMA, CHUNK_CHARS, API,
-                       EMBEDDING.get('endpoint'), MODEL, DIMS])
+    signature = [SCHEMA, CHUNK_CHARS, API, EMBEDDING.get('endpoint'), MODEL, DIMS]
+    credential_rules = credential_options()
+    if any(credential_rules):
+        secrets.configurable_filters(*credential_rules)  # validate before changing the index
+        signature.append(credential_rules)
+    return json.dumps(signature)
 
 
 def index(db, sources, embedder=None, full=False, log=print, should_stop=None, force=False):
@@ -638,12 +692,30 @@ def _embed_missing(db, embedder, stats, log, should_stop, force=False):
 WORD = re.compile(r'\w+', re.U)
 
 
+@lru_cache(maxsize=8)
+def _compile_prefix_rules(items):
+    if any(type(trim) is not int or trim < 1 for _, trim in items):
+        raise ValueError('search.prefix_rules values must be positive integers')
+    try:
+        return [(re.compile(pattern, re.I), trim) for pattern, trim in items]
+    except re.error as error:
+        raise ValueError(f'Invalid search.prefix_rules: {error}') from error
+
+
 def fts_query(text):
     """OR of safely quoted, case-insensitive prefix terms."""
+    setting = SEARCH.get('prefix_rules', {})
+    if not isinstance(setting, dict) or any(type(trim) is not int for trim in setting.values()):
+        raise ValueError('search.prefix_rules must map patterns to integer suffix lengths')
+    rules = _compile_prefix_rules(tuple(setting.items()))
     terms = []
     for word in WORD.findall(text.lower()):
         if len(word) < 2:
             continue
+        for pattern, trim in rules:
+            if len(word) - trim >= 2 and pattern.search(word):
+                word = word[:-trim]
+                break
         terms.append('"' + word.replace('"', '') + '"*')
     return ' OR '.join(dict.fromkeys(terms))
 
@@ -653,10 +725,10 @@ def _clean(text, limit=220):
     return text if len(text) <= limit else text[:limit - 3].rstrip() + '...'
 
 
-def _embed_query(text, embedder, lexical_only):
+def _embed_query(text, embedder, lexical_only, lexical_reason='keyword-only mode'):
     """(vector or None, reason). A failed semantic probe falls back to keyword ranking."""
     if lexical_only:
-        return None, 'keyword-only mode'
+        return None, lexical_reason
     if embedder is None:
         return None, 'no embedder'
     busy = getattr(embedder, 'busy', None)
@@ -668,14 +740,15 @@ def _embed_query(text, embedder, lexical_only):
         return None, 'embeddings busy' if _is_timeout(error) else 'embeddings unavailable'
 
 
-def search(db, text, embedder=None, limit=10, lexical_only=False, sources=None):
+def search(db, text, embedder=None, limit=10, lexical_only=False, sources=None,
+           *, lexical_reason='keyword-only mode'):
     """Hybrid query. Returns the JSON contract (see fleet-search --help).
     sources: optional set of source names (vault, projects, or a configured extra source) to keep."""
     before = db.stamp() if isinstance(db, ImmutableIndex) else None
-    if embedder is not None and meta(db, 'signature') != index_signature():
+    if not lexical_only and embedder is not None and meta(db, 'signature') != index_signature():
         qvec, reason = None, 'embedding configuration changed; run fleet-search index'
     else:
-        qvec, reason = _embed_query(text, embedder, lexical_only)
+        qvec, reason = _embed_query(text, embedder, lexical_only, lexical_reason)
     # One read transaction: a concurrent index run cannot mix old rows with new ones.
     db.execute('BEGIN')
     try:

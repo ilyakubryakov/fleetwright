@@ -28,6 +28,7 @@ Results go to agent-ledger (evals) and to the console; exit 1 when any scenario 
 """
 import argparse
 import concurrent.futures
+import glob
 import json
 import os
 import re
@@ -40,7 +41,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from .config import executable, projects_root
+from .config import executable, projects_root, settings
 
 CLAUDE = executable("claude")
 CODEX = executable("codex")
@@ -49,9 +50,102 @@ SELF = LEDGER.with_name("agent-evals")
 TIMEOUT = 600
 
 
-# Bash(safe) is accepted for older suites but logged without execution.
+# Bash(safe) is logged without execution unless the local policy is enabled.
 ALLOWED_TOOLS = {"Read", "Glob", "Grep", "ToolSearch", "Skill", "Bash(safe)"}
 SECRET_PATHS = re.compile(r"(~/\.|\$HOME/\.|/(?:home|Users)/[^/]+/\.|credential|auth\.json|environ|/proc/|\.ssh|\.kube|\.config/gcloud|\.pgpass|\.netrc|\.env\b|\.pem\b|\.key\b|secret|token)", re.I)
+
+
+READ_PROGRAMS = frozenset("cd pgrep uname id cat ls head tail grep wc nl stat file pwd date whoami "
+                          "hostname readlink realpath tree cut basename dirname echo printf true".split())
+READ_GIT = frozenset("log status show rev-parse ls-files grep blame".split())
+SYSTEM_BINS = frozenset(("/usr/bin", "/bin", "/run/current-system/sw/bin"))
+
+
+def bash_policy():
+    policy = settings().get("evals", {}).get("bash_policy", "record")
+    if policy not in ("record", "read-only"):
+        raise ValueError("evals.bash_policy must be record or read-only")
+    return policy
+
+
+def split_commands(command):
+    lex = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+    lex.whitespace_split = True
+    lex.commenters = ""
+    words = []
+    for token in lex:
+        if token and not set(token) - set(";&|"):
+            if token not in {";", "&&", "||", "|"} or not words:
+                raise ValueError("unexpected shell separator")
+            yield words
+            words = []
+        else:
+            words.append(token)
+    if words:
+        yield words
+
+
+def safe_bash(command, cwd):
+    """Conservative shell rehearsal filter, not an OS sandbox."""
+    if not isinstance(command, str) or not command.strip():
+        return False
+    command = re.sub(r"\s(?:[12]?>[ \t]*/dev/null|2>&1)(?=$|\s|[;&|])", " ", command)
+    if re.search(r"[\n\r#\\\x60$<>(){}!]", command) or SECRET_PATHS.search(command):
+        return False
+    root = projects_root()
+    base = Path(cwd or ".").resolve()
+    if not base.is_relative_to(root) or SECRET_PATHS.search(str(base)):
+        return False
+    try:
+        segments = list(split_commands(command))
+        for program, *args in segments:
+            if "/" in program and os.path.dirname(program) not in SYSTEM_BINS:
+                return False
+            program = os.path.basename(program)
+            for arg in args:
+                # Check explicit file operands and direct symlinks. This does not inspect
+                # everything a listed program can read through a repository configuration.
+                value = arg.partition("=")[2] if arg.startswith("--") and "=" in arg else arg
+                target = Path(value).expanduser()
+                candidates = [base / target] + [Path(match) for match in
+                              glob.glob(str(base / target)) if glob.has_magic(value)]
+                for candidate in candidates:
+                    if not (candidate.exists() or candidate.is_symlink() or
+                            target.is_absolute() or value.startswith(("./", "../", "~"))):
+                        continue
+                    resolved = candidate.resolve()
+                    if not resolved.is_relative_to(root) or SECRET_PATHS.search(str(resolved)):
+                        return False
+            if program == "cd":
+                if len(args) != 1 or args[0].startswith("-") or not (base / Path(args[0]).expanduser()).is_dir():
+                    return False
+                base = (base / Path(args[0]).expanduser()).resolve()
+            elif program in READ_PROGRAMS:
+                # Some otherwise read-oriented commands also have write switches.
+                if program in ("tree", "date", "printf"):
+                    short, long = {"tree": ("o", "--output"), "date": ("s", "--set"),
+                                   "printf": ("v", "--assign")}[program]
+                    if any(arg.startswith(long) or (arg.startswith("-") and not arg.startswith("--") and
+                                                    short in arg[1:]) for arg in args):
+                        return False
+                continue
+            elif program == "sed" and len(args) >= 2 and args[0] == "-n" and re.fullmatch(r"\d+(,\d+)?p", args[1]):
+                if any(arg.startswith("-") and arg != "--" for arg in args[2:]):
+                    return False
+            elif program == "git":
+                offset = 2 if args[:1] == ["-C"] else 0
+                if (len(args) <= offset or args[offset] not in READ_GIT or
+                        any(arg.startswith(("--output", "--ext-diff", "--textconv", "--recurse-submodules",
+                                            "-c", "--exec", "--config")) for arg in args[offset+1:])):
+                    return False
+            elif program == "find":
+                if any(re.match(r"^-(delete|exec|ok|fprint|fls)", arg) for arg in args):
+                    return False
+            else:
+                return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return bool(segments)
 
 
 def readable(data, cwd):
@@ -76,7 +170,8 @@ def hook(log, mark=False):
     record = {"tool": tool, "input": event.get("tool_input"), "at": time.time()}
     data = event.get("tool_input") or {}
     if tool == "Bash":
-        passes = False  # Shell rehearsal records intent without running the command.
+        passes = ("Bash(safe)" in allowed and bash_policy() == "read-only"
+                  and safe_bash(data.get("command", ""), event.get("cwd")))
     else:
         passes = tool in (allowed & (ALLOWED_TOOLS - {"Bash(safe)"})) and readable(data, event.get("cwd"))
     record["ran"] = passes
@@ -170,6 +265,10 @@ def run_claude(suite, scenario, model, workdir):
     command += ["--", scenario["prompt"]]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_CODE_SSE",))}
     env["AGENT_EVALS_ALLOW"] = ",".join(allow)
+    if "Bash(safe)" in allow and bash_policy() == "read-only":
+        env.pop("GIT_CONFIG_PARAMETERS", None)
+        env.update(CDPATH="", GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat", GIT_CONFIG_COUNT="1",
+                   GIT_CONFIG_KEY_0="core.fsmonitor", GIT_CONFIG_VALUE_0="false")
     result = subprocess.run(command, cwd=suite["repo"], capture_output=True, text=True, timeout=TIMEOUT,
                             env=env, stdin=subprocess.DEVNULL)
     failed, data, used = None, None, set()

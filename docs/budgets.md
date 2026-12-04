@@ -24,8 +24,8 @@ decides and verifies. Light models can run focused mechanical subtasks. Use
 
 Set `budget.codex = true` to read signed-in Codex quotas through its
 app-server. There is no bundled provider login or private quota scraper.
-For other providers, set `budget.command` to a trusted adapter returning
-this shape on stdout. Timestamps are Unix seconds,
+For other providers, set `budget.command` to a trusted adapter (an argv array,
+not a shell command) returning this shape on stdout. Timestamps are Unix seconds,
 and `updatedAt` should reflect the actual fetch time. Provider IDs supported
 are `claude`, `codex`, `google` (Antigravity), and `gemini`.
 
@@ -34,6 +34,20 @@ are `claude`, `codex`, `google` (Antigravity), and `gemini`.
 ```
 
 Replace the example timestamps with current values from your adapter. A
-missing data source means that provider's quota is unavailable. Configure local endpoints in
-`[local_models.NAME]` and optionally name a bearer-token environment
-variable with `key_env`. Use `agent-budget --json` for structured output.
+missing data source means that provider's quota is unavailable. If an external
+tool already writes quota files, set `budget.provider_cache_files` to a map of
+provider IDs to paths. Each file contains a single provider object (the ID
+comes from the map). The files are read, never rewritten. They take precedence
+over Fleetwright's own saved quotas, but command results or the built-in
+Codex probe take precedence over files on an uncached run. Relative cache
+paths use `$XDG_CACHE_HOME` or `~/.cache`.
+
+Configure local endpoints in `[local_models.NAME]`. They can read a bearer
+token from `key_env` or, if that variable is unset or empty, from `key_file`.
+Use `budget.local_cache_file` to reuse an existing model-probe cache. An
+uncached run refreshes this file and `--cached` reads it without probing.
+
+`budget.preference_hint` appends text to the summary when a fresh provider
+can be ranked. `{agent}` is replaced with the least-used fresh provider.
+`budget.hint_lines` adds lines only to the full text report. Neither option
+changes the structured output from `agent-budget --json`.

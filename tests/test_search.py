@@ -1,9 +1,12 @@
 """fleet-search: chunking, privacy filters, incremental index and hybrid ranking (fake embedder)."""
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,6 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 from fleetwright import search as ss
+from fleetwright import search_cli as cli
 
 TOPICS = {'backup': ('backup', 'restore'), 'food': ('crepe', 'recipe', 'batter', 'pancake'),
           'guitar': ('guitar', 'riff')}
@@ -103,6 +107,22 @@ class PrivacyTests(Base):
             self.assertTrue(ss.secret_name(Path(name)), name)
         for name in ('Keyboard dead keys.md', 'Backups.md', 'Environment notes.md', 'editor-env.md'):
             self.assertFalse(ss.secret_name(Path(name)), name)
+
+    def test_configured_credential_filters_rebuild_an_existing_index(self):
+        body = ('# Example\n\n## Assignment\n\nAccessword: example987\n\n'
+                '## Reference\n\nAccessword: consult the operator guide.\n\n'
+                '## Table\n\n| Accessword | Owner |\n| another456 | A |\n')
+        self.write('Work/Example.md', body)
+        db, _ = self.index()
+        self.assertIn('example987', ' '.join(row[0] for row in db.execute('SELECT body FROM chunks')))
+        with patch.object(ss, 'SEARCH', {'credential_terms': ['accessword'],
+                                         'credential_reference_patterns': [r'consult\b']}):
+            db, stats = self.index()
+            bodies = ' '.join(row[0] for row in db.execute('SELECT body FROM chunks'))
+        self.assertIn('consult the operator guide', bodies)
+        self.assertNotIn('example987', bodies)
+        self.assertNotIn('another456', bodies)
+        self.assertEqual(stats['tables_dropped'], 1)
 
     def test_secret_files_and_chunks_are_not_indexed(self):
         self.write('Work/Keys.md', '# Keys\n\nwhatever text here\n')
@@ -242,6 +262,43 @@ class IndexTests(Base):
         self.assertEqual(embedder2.calls, [])
         self.assertEqual(embedder2.unloaded, 0)
 
+    def test_configured_ollama_unload(self):
+        for enabled, api in ((True, 'ollama'), (False, 'ollama'), (True, 'openai')):
+            with self.subTest(enabled=enabled, api=api), \
+                    patch.object(ss, 'EMBEDDING', {'endpoint': 'http://localhost:1',
+                                                  'unload_after_index': enabled}), \
+                    patch.object(ss, 'MODEL', 'embedding-model'), patch.object(ss, 'API', api), \
+                    patch.object(ss.Embedder, '_post') as post:
+                ss.configured_embedder().unload()
+            if enabled and api == 'ollama':
+                post.assert_called_once_with({'model': 'embedding-model', 'input': [], 'keep_alive': 0},
+                                             timeout=15)
+            else:
+                post.assert_not_called()
+
+    def test_index_idle_io_is_optional_and_linux_only(self):
+        for enabled, platform in ((True, 'linux'), (False, 'linux'), (True, 'darwin')):
+            with self.subTest(enabled=enabled, platform=platform), \
+                    patch.object(ss.os, 'nice', return_value=0) as nice, \
+                    patch.object(ss.sys, 'platform', platform), \
+                    patch.object(ss.subprocess, 'run') as command:
+                ss.lower_priority(idle_io=enabled)
+            self.assertEqual([call.args for call in nice.call_args_list], [(0,), (19,)])
+            if enabled and platform == 'linux':
+                self.assertEqual(command.call_args.args[0], ['ionice', '-c', '3', '-p', str(os.getpid())])
+            else:
+                command.assert_not_called()
+
+    def test_busy_watch_throttles_and_rechecks(self):
+        with patch.object(ss.time, 'monotonic', return_value=0) as now, \
+                patch.object(ss, 'is_busy', side_effect=[False, True]) as probe:
+            watch = ss.BusyWatch(['activity-hook'])
+            self.assertFalse(watch())
+            self.assertFalse(watch())
+            now.return_value = 0.3
+            self.assertTrue(watch())
+            self.assertEqual(probe.call_count, 2)
+
     def test_touch_without_change_does_not_reembed(self):
         self.index(FakeEmbedder())
         path = self.vault / 'Music/Riffs.md'
@@ -300,6 +357,12 @@ class QueryTests(Base):
         self.assertEqual(ss.fts_query('backups'), '"backups"*')
         self.assertIn('"backup"*', ss.fts_query('backup "x"'))
         self.assertEqual(ss.fts_query('a !'), '')
+
+    def test_configurable_keyword_suffix_rules_in_order(self):
+        terms = 'backups recipe recorded'
+        with patch.object(ss, 'SEARCH', {'prefix_rules': {r'.*ups$': 2, r'.*s$': 1, r'.*ed$': 2}}):
+            self.assertEqual(ss.fts_query(terms), '"backu"* OR "recipe"* OR "record"*')
+        self.assertEqual(ss.fts_query(terms), '"backups"* OR "recipe"* OR "recorded"*')
 
     def test_semantic_finds_synonyms(self):
         db, _ = self.index(FakeEmbedder())
@@ -370,5 +433,80 @@ class QueryTests(Base):
         self.assertEqual(embedder.calls, [])
         self.assertEqual(result['mode'], 'lexical')
         self.assertEqual(result['results'][0]['title'], 'Riffs')
+
+
+class SearchCliTests(Base):
+    def test_busy_command_skips_index_and_disables_query_embeddings(self):
+        db, _ = self.index()
+        db.close()
+        config = {'busy_command': [sys.executable, '-c', 'raise SystemExit(0)'],
+                  'busy_reason': 'focus mode'}
+        out = io.StringIO()
+        with patch.object(ss, 'SEARCH', config), patch.object(ss, 'STATE', self.state), \
+                patch.object(ss, 'connect') as connect, patch.object(ss, 'configured_embedder') as embedder, \
+                redirect_stdout(out):
+            self.assertEqual(cli.main(['index']), 0)
+            self.assertEqual(cli.main(['index', '--force']), 0)
+            response = cli.run_query('riff', 10, save=False)
+        connect.assert_not_called()
+        embedder.assert_not_called()
+        self.assertIn('Focus mode is on; indexing skipped.', out.getvalue())
+        self.assertEqual(response['reason'], 'focus mode')
+        self.assertEqual(response['results'][0]['title'], 'Riffs')
+
+    def test_saved_query_uses_custom_timeout_and_open_command(self):
+        db, _ = self.index()
+        db.close()
+        hits = self.state / 'last.json'
+        config = {'open_command': ['~/bin/sample-opener', '--example']}
+        with patch.object(ss, 'SEARCH', config), patch.object(ss, 'STATE', self.state), \
+                patch.object(ss, 'EMBEDDING', {'query_timeout_saved_seconds': 4}), \
+                patch.object(cli, 'LAST', hits), patch.object(ss, 'configured_embedder', return_value=None) as embed, \
+                patch.object(cli.subprocess, 'Popen') as launch:
+            cli.run_query('crepe', 10, save=False)
+            cli.run_query('riff', 10)
+            self.assertEqual(cli.main(['open', '1']), 0)
+        self.assertEqual([call.args for call in embed.call_args_list], [(15,), (4,)])
+        self.assertEqual(launch.call_args.args[0],
+                         [str(Path.home() / 'bin/sample-opener'), '--example',
+                          str(self.vault / 'Music/Riffs.md')])
+        self.assertTrue(launch.call_args.kwargs['start_new_session'])
+
+    def test_explicit_search_state_dir_does_not_change_default_state(self):
+        path = self.root / 'config.toml'
+        search_path = self.root / 'explicit'
+        path.write_text(f'state_dir = {json.dumps(str(self.state))}\n'
+                        f'vault_path = {json.dumps(str(self.vault))}\n'
+                        f'projects_root = {json.dumps(str(self.root / "no-projects"))}\n'
+                        '[search]\n'
+                        f'state_dir = {json.dumps(str(search_path))}\n')
+        env = dict(os.environ, FLEETWRIGHT_CONFIG=str(path))
+        proc = subprocess.run([sys.executable, str(ROOT / 'bin/fleet-search'), 'index'],
+                              env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((search_path / 'index.sqlite').is_file())
+        self.assertFalse(self.state.exists())
+
+    def rofi(self, status, text, info=''):
+        out = io.StringIO()
+        with patch.dict(os.environ, {'ROFI_RETV': status, 'ROFI_INFO': info}), redirect_stdout(out):
+            self.assertEqual(cli.main(['rofi', text]), 0)
+        return out.getvalue()
+
+    def test_rofi_search_selection_and_no_results(self):
+        result = {'reason': 'focus mode', 'results': [{'title': 'Demo', 'heading': 'Release',
+                  'snippet': 'found\nmatch', 'path': '/tmp/note.md'}]}
+        with patch.object(cli, 'run_query', return_value=result) as query, \
+                patch.object(cli, 'open_path', return_value=0) as opened:
+            rows = self.rofi('2', '-release')
+            query.assert_called_once_with('-release', 15)
+            opened.assert_not_called()
+            self.assertIn('focus mode: keywords only', rows)
+            self.assertIn(f'{cli.ROW_MARK}\0display\x1fDemo › Release   · found match'
+                          '\x1finfo\x1f/tmp/note.md', rows)
+            self.rofi('1', cli.ROW_MARK, '/tmp/note.md')
+            opened.assert_called_once_with('/tmp/note.md', detached=True)
+            query.return_value = {'reason': None, 'results': []}
+            self.assertIn('nonselectable\x1ftrue', self.rofi('2', 'missing'))
 
 

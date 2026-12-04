@@ -4,10 +4,10 @@ import http.client
 import json
 import os
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 from .config import settings, state_dir
 from .files import read_json, write_json
@@ -24,52 +24,69 @@ def cache_dir():
     return state_dir() / 'budget'
 
 
+def cache_file(value):
+    root = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+    return root / Path(value).expanduser()
+
+
 def cached_providers():
     return read_json(cache_dir() / 'quota.json', {}, value_type=dict)
 
 
+def provider_map(data):
+    rows = data.get('providers') if isinstance(data, dict) else None
+    return {row['id']: row for row in rows if isinstance(row, dict)
+            and isinstance(row.get('id'), str) and row['id'] in NAMES} if isinstance(rows, list) else {}
+
+
 def subscriptions(cached=False):
-    stored = cached_providers().get('providers')
-    providers = {row['id']: row for row in stored if isinstance(row, dict)
-                 and isinstance(row.get('id'), str)} if isinstance(stored, list) else {}
+    stored = provider_map(cached_providers())
+    providers = {}
+    for provider_id, filename in BUDGET.get('provider_cache_files', {}).items():
+        if provider_id in NAMES:
+            row = read_json(cache_file(filename), value_type=dict)
+            if row is not None:
+                providers[provider_id] = {**row, 'id': provider_id}
+    providers.update((key, row) for key, row in stored.items() if key not in providers)
     refreshed = False
-    if not cached and BUDGET.get('command'):
+    if not cached and (command := BUDGET.get('command')):
         try:
-            done = subprocess.run(BUDGET['command'], capture_output=True, text=True, timeout=60,
+            argv = [os.path.expanduser(command[0]), *command[1:]]
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=60,
                                   stdin=subprocess.DEVNULL, check=True)
             data = json.loads(done.stdout)
-            if isinstance(data, dict) and isinstance(data.get('providers'), list):
-                providers.update((row['id'], row) for row in data['providers'] if isinstance(row, dict)
-                                 and isinstance(row.get('id'), str))
-                refreshed = True
+            if not isinstance(data, dict) or not isinstance(data.get('providers'), list):
+                raise ValueError('invalid quota response')
+            live = provider_map(data)
+            providers = {**live, **{key: row for key, row in providers.items() if key not in live}}
+            stored.update(live)
+            refreshed = bool(live)
         except (OSError, ValueError, subprocess.SubprocessError):
-            for provider in providers.values():
-                provider['stale'] = True
+            providers = {key: {**row, 'stale': True} for key, row in providers.items()}
     if not cached and BUDGET.get('codex'):
         try:
             windows = codex_windows()
             if windows:
                 providers['codex'] = {'id': 'codex', 'updatedAt': time.time(), 'windows': windows}
+                stored['codex'] = providers['codex']
                 refreshed = True
             else:
                 raise ValueError('no Codex windows')
         except (OSError, ValueError, subprocess.SubprocessError):
             if 'codex' in providers:
-                providers['codex']['stale'] = True
+                providers['codex'] = {**providers['codex'], 'stale': True}
     if refreshed:
         try:
-            write_json(cache_dir() / 'quota.json', {'providers': list(providers.values())}, parent_mode=0o700)
+            write_json(cache_dir() / 'quota.json', {'providers': list(stored.values())}, parent_mode=0o700)
         except OSError:
             pass
     rows = []
     now = time.time()
     for provider in providers.values():
-        if provider.get('id') not in NAMES:
-            continue
         history = provider.get('windows')
         windows = [window for window in (history if isinstance(history, list) else [])
                    if isinstance(window, dict) and type(window.get('usedPercent')) in (int, float)
-                   and 0 <= window['usedPercent'] <= 100]
+                   and 0 <= window['usedPercent'] < float('inf')]
         tight = max(windows, key=lambda w: w.get('usedPercent', 0)) if windows else None
         week = max((w for w in windows if w.get('windowMinutes') == 10080),
                    key=lambda w: w.get('usedPercent', 0), default=None)
@@ -85,7 +102,8 @@ def subscriptions(cached=False):
 
 
 def local_models(cached=False):
-    path = cache_dir() / 'agent-budget-local.json'
+    filename = BUDGET.get('local_cache_file')
+    path = cache_file(filename) if filename else cache_dir() / 'agent-budget-local.json'
     if cached:
         try:
             saved = {row['node']: row for row in json.loads(path.read_text()) if isinstance(row, dict)
@@ -111,6 +129,11 @@ def local_models(cached=False):
             url += '/models'
         request = urllib.request.Request(url)
         key = os.environ.get(endpoint.get('key_env', ''))
+        if not key and (key_file := endpoint.get('key_file')):
+            try:
+                key = Path(key_file).expanduser().read_text().strip()
+            except (OSError, UnicodeError):
+                pass
         if key:
             request.add_unredirected_header('Authorization', f'Bearer {key}')
         try:
@@ -163,7 +186,12 @@ def main():
         listings.append(f"{row['node']} {detail}")
     line = ('Agent budget: ' + ', '.join(parts or ['usage unavailable']) + '. Local LLM: '
             + (' | '.join(listings) or 'no endpoints configured') + '.')
+    if order and (hint := BUDGET.get('preference_hint')):
+        line += ' ' + hint.replace('{agent}', order[0])
     print(line)
+    if not args.short:
+        for line in BUDGET.get('hint_lines', []):
+            print(line)
 
 
 if __name__ == '__main__':

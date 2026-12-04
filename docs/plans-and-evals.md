@@ -5,8 +5,8 @@ tries to do under a known prompt. A smoke run repeats a short eval subset
 when an installed agent CLI changes.
 
 > **A plan is a review aid, not a security boundary.** A process can answer
-> the confirmation prompt from a pseudo-terminal. `--notify` prints the code
-> to the caller's terminal, not to an independent channel. A process with
+> the confirmation prompt from a pseudo-terminal. By default, `--notify`
+> prints the code to the caller's terminal. A process with
 > unrestricted access under the same OS user can read the MAC key and
 > modify the state. Run approval and execution from a trusted operator environment.
 
@@ -56,12 +56,35 @@ covered. The total file-content limit is 200 MiB. A command plan cannot be
 proposed or run if there are no eligible working-tree files or symlinks.
 
 The fingerprint is checked at proposal, approval, and immediately before the
-run, not between steps. Steps can write files for later steps to use. It
-does not freeze the working tree or protect against changes during a run.
+run. By default, steps can write files for later steps to use.
+Set `plan.snapshot = "full-tree"` to also fingerprint ignored and dependency
+files and reject broken links and links to excluded or external paths.
+Set `plan.recheck_snapshot = true` to recheck before each step and verification.
+Neither option freezes the working tree.
 Each verification runs after its command. Execution stops at the first
 failure. Rollback text is advisory. Optional scope plans use
-`plan_scope_repos` and are not fingerprinted. Their `allows` command is a
+`plan.scope_repos` (or the legacy top-level `plan_scope_repos`) and are not fingerprinted. Their `allows` command is a
 check for a separate guard, not a sandbox.
+
+For out-of-band approval, set `plan.notify_command` to an argument array.
+The command runs without a shell and receives a JSON object with `id`,
+`code`, `plan` and rendered `text` on stdin. Exit 0 only after delivery.
+The caller still receives only `{"id": ..., "code_sent": ...}` on stdout.
+Helper output is discarded and delivery errors do not fall back to the terminal.
+Use `plan.require_notify`, `plan.require_code` and `plan.allowed_channels`
+to require the flags and restrict approval channels. Use
+`plan.allowed_reject_actors` to constrain explicit rejection actors.
+`plan.secret_dir` selects the directory for `secret` and `spent`. Keep both
+in place on migration, and protect the config, code and helpers from the
+proposer. Treat command-line channel and actor labels as audit fields, not authentication.
+
+`plan.messages` optionally changes rendered text only. Its keys are `code`
+(`{code}`), `title` (`{id}`, `{title}`), `directory` (`{repo}`), `agent`
+(`{agent}`, `{prod}`), `scope` (`{hours}`), `allowed`,
+`irreversible_commands`, `status` (`{status}`), `irreversible`, `verify` and
+`rollback`. Preserve the code and identifying fields in custom templates.
+Prior implementations with different plan hashes or no recorded PATH
+need to finish or re-propose open plans. Their records remain readable.
 
 ### Restrict the proposing agent
 
@@ -145,7 +168,11 @@ agent-smoke --status --suite examples/claude.toml
 
 Claude rehearsals log intent through a PreToolUse hook and deny calls unless
 the suite permits a supported read or skill tool. Bash is recorded but not
-run. Codex gets a temporary profile, observes JSONL tool events and can run
+run by default. With `evals.bash_policy = "read-only"`, suites that explicitly
+allow `Bash(safe)` can run filtered read commands, simple chains and pipelines.
+The hook rejects writes and expanded shell syntax it cannot review. This is
+a command filter for trusted fixtures, not a sandbox for untrusted agents
+or repositories. Codex gets a temporary profile, observes JSONL tool events and can run
 shell commands in a read-only sandbox that can read files. A suite's relative
 `repo` is resolved from the directory containing the suite TOML file, and
 defaults to that directory. Use trusted synthetic fixtures
@@ -153,3 +180,16 @@ without credentials. This runner measures behavior and is not an OS security
 boundary. All outcomes go to the ledger. Separate product CLI tests from
 the offline unit suite. Smoke retries an incomplete run with backoff; a
 completed behavioral failure is reported without continually rerunning it.
+
+Set `smoke_suites` to the TOML fixtures to use by default. In `--gate`,
+`smoke.busy_command` defers work on exit 0 and permits it on exit 1.
+An optional `smoke.gate_command` receives the full `agent-smoke --run` argv
+for background dispatch. It should return after accepting the run and avoid
+duplicate launches. The gate returns 1 for a successful dispatch (nothing
+to report yet), or 2 for a dispatch failure.
+`smoke.notify_command` receives a JSON failure summary on stdin with
+`versions`, `complete`, `total`, `exit` and `failures`. Failures include
+`suite`, `id`, a short `prompt` and `categories`, without tool output.
+It exits 0 on delivery. Incomplete runs back off and send at most one
+successful report per version pair. A complete failure with an undelivered
+report stays eligible for a retry.

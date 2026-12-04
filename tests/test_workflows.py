@@ -266,6 +266,9 @@ class RunnerTests(TemporaryHome):
 class PlanTests(TemporaryHome):
     def setUp(self):
         super().setUp()
+        defaults = patch.object(plan, 'OPTIONS', {})
+        defaults.start()
+        self.addCleanup(defaults.stop)
         self.repo = self.root / 'project'
         self.repo.mkdir()
         (self.repo / 'README.md').write_text('Fixture project\n')
@@ -684,7 +687,7 @@ class LauncherAndBudget(TemporaryHome):
             {'id': 'claude', 'updatedAt': time.time(), 'windows': [{'usedPercent': 42}]},
             {'id': 'codex', 'updatedAt': 0, 'windows': [{'usedPercent': 1}]},
         ]}))
-        with patch.object(budget, 'cache_dir', return_value=state), patch.object(
+        with patch.object(budget, 'cache_dir', return_value=state), patch.object(budget, 'BUDGET', {}), patch.object(
                 budget, 'LOCAL', {'box': {'endpoint': 'http://localhost/v1'}}), patch.object(
                 budget.LOCAL_OPENER, 'open') as fetch, patch.object(
                 sys, 'argv', ['agent-budget', '--cached', '--json']), redirect_stdout(io.StringIO()) as out:

@@ -10,4 +10,4 @@ try:
     from fleetwright.search_cli import main
     sys.exit(main())
 except (OSError, ValueError) as error:
-    sys.exit(f'fleet-search: {error}')
+    sys.exit(f'{Path(sys.argv[0]).name}: {error}')

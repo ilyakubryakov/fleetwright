@@ -25,6 +25,7 @@ fleet-search query 'release decision' --no-save --source vault,projects -n 6
 fleet-search query 'release decision' --json
 fleet-search open 1
 fleet-search status --json
+rofi -show notes -modes 'notes:fleet-search rofi'
 ```
 
 Read a short section around the returned `path:line > heading`. For PDFs,
@@ -46,3 +47,35 @@ the tool is available.
 Search filters catch some common credential patterns, not every secret. Only
 index material safe for local storage and safe to send to your configured
 embedding endpoint. Use `search_excludes` for directories such as private notes.
+
+Optional `[search]` settings:
+
+- `state_dir` overrides the index directory. It defaults to `search` under the
+  shared state directory. To switch from a legacy index, preserve it for
+  rollback, copy `last.json` into the new index directory if you want to keep
+  saved result numbers, and run `index`. Keyword results become available after
+  the file scan commits. Vector generation depends on corpus size and endpoint
+  throughput. A later `index` resumes missing vectors.
+- `busy_command` is an argv array whose exit status is 0 for busy and 1 for
+  available. Other statuses are errors. A busy host skips indexing even with
+  `--force`. The command is checked periodically during the file walk and
+  vector batches. Queries only use keywords while busy and show `busy_reason`
+  (default `"busy mode"`).
+- `idle_io = true` asks Linux to set idle I/O scheduling through `ionice`,
+  when available. Indexing uses nice 19 by default where supported.
+- `open_command` is an argv array. An absolute result path is appended as
+  one argument and the command runs detached. The default opens files with
+  `open` on macOS and `xdg-open` elsewhere. In rofi script mode, typed Enter
+  submits a search and Enter on a selected row opens that result.
+- `prefix_rules` maps regular expressions to the number of characters to
+  remove from the end of a word before keyword-prefix matching. The first
+  applicable rule wins and leaves at least two characters. Unset means no
+  truncation.
+- `credential_terms` extends the search filters with literal credential labels.
+  `credential_reference_patterns` optionally lets a credential assignment's
+  right-hand side start with a known non-secret reference phrase. Changing
+  these settings requires an index run before relying on the new filters.
+
+Under `[embedding]`, `query_timeout_saved_seconds` sets the timeout for
+interactive and saved queries (15 seconds by default). `unload_after_index`
+opts in to asking Ollama to unload the model when vector indexing finishes.

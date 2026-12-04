@@ -27,7 +27,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .config import state_dir
+from .config import settings, state_dir
 
 HOME = Path.home()
 DB = Path(os.environ.get("AGENT_LEDGER_DB", state_dir() / "ledger.db"))
@@ -609,7 +609,9 @@ def cmd_summary(args):
     # Summary is read-only and also supports ledgers not yet migrated by a writer.
     has_source = any(col[0] == "source" for col in db.execute("SELECT * FROM approvals LIMIT 0").description)
     source = "coalesce(source, 'unknown')" if has_source else "'unknown'"
-    include = "kind = 'plan' OR source = 'manual'" if has_source else "kind = 'plan'"
+    include = "kind = 'plan'"
+    if has_source and not settings().get("ledger", {}).get("summary_plan_only", False):
+        include += " OR source = 'manual'"
     out["approvals"] = q(f"""SELECT at, kind, ref, decision, channel, {source} AS source
                              FROM approvals WHERE {include} ORDER BY at DESC LIMIT 6""")
     out["denied"] = q("""SELECT r.repo AS repo, count(*) AS n FROM calls c JOIN runs r ON r.id = c.run_id

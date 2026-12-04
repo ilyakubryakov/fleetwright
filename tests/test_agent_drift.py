@@ -1,8 +1,10 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -26,6 +28,7 @@ class AgentDrift(unittest.TestCase):
         memory.mkdir(parents=True)
         (memory / "MEMORY.md").write_text("- line\n" * 190)
         self.env = {**os.environ, "FLEETWRIGHT_CONFIG": str(config), "AGENT_LEDGER_DB": str(self.root / "ledger.db"), "AGENT_DRIFT_REPOS": str(repo),
+                    "XDG_STATE_HOME": str(self.root / "state"),
                     "AGENT_DRIFT_MEMORY": str(self.root / "projects"),
                     "AGENT_LEDGER_CLAUDE": str(self.root / "none/*.jsonl"), "AGENT_LEDGER_CODEX": str(self.root / "none/*.jsonl")}
 
@@ -107,6 +110,54 @@ class AgentDrift(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("CLAUDE.md contains a configured forbidden character", result.stdout)
         self.assertNotIn("U+0451", result.stdout)
+
+    def test_literal_extra_markers_and_group_specific_keys_preserve_findings(self):
+        projects = self.root / "projects"
+        repos = [projects / group / "tool" for group in ("labs", "sandbox")]
+        for repo in repos:
+            repo.mkdir(parents=True)
+            (repo / "CLAUDE.md").write_text(
+                "# Tool\nUse `ops+config/missing`.\nReviewed (on): 2001-01-01.\nOne\u00a0two.\n")
+        self.env["AGENT_DRIFT_REPOS"] = ":".join(map(str, repos))
+        config = Path(self.env["FLEETWRIGHT_CONFIG"])
+        config.write_text(f'projects_root = "{projects}"\n')
+        baseline = self.run_tool("--gate")
+        self.assertNotIn("ops+config/missing", baseline.stdout)
+        self.assertNotIn("2001-01-01", baseline.stdout)
+        self.assertIn("labs/tool", baseline.stdout)
+        config.write_text(config.read_text()
+                          + '[drift]\nbare_repo_groups = ["labs"]\nextra_path_roots = ["ops+config"]\n'
+                          + 'extra_date_markers = ["reviewed (on)"]\nstyle_finding_suffix = "contains old typography"\n'
+                          + '[hygiene]\nforbidden_chars = ["\\u00A0"]\n')
+        known = ("docs", "tool", f"style: {repos[0]}/CLAUDE.md contains old typography")
+        subprocess.run([sys.executable, str(BIN / "agent-ledger"), "finding", "add", *known],
+                       text=True, env=self.env, check=True, timeout=15, capture_output=True)
+        result = self.run_tool("--gate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout.rsplit("#commit ", 1)[1])
+        self.assertNotIn(list(known), payload)
+        self.assertIn(["docs", "sandbox/tool", f"style: {repos[1]}/CLAUDE.md contains old typography"], payload)
+        for key in ("tool", "sandbox/tool"):
+            self.assertIn(["drift", key, "CLAUDE.md names ops+config/missing, which does not exist"], payload)
+            self.assertIn(["drift", key, 'CLAUDE.md: "Reviewed (on) 2001-01-01" is over 90 days old'], payload)
+
+    def test_report_messages_do_not_change_machine_payload(self):
+        first = self.run_tool("--gate")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        with sqlite3.connect(self.env["AGENT_LEDGER_DB"]) as ledger:
+            ledger.execute("INSERT INTO runs (id, agent, repo) VALUES ('run', 'codex', '/projects/tool')")
+            ledger.execute("INSERT INTO calls (id, run_id, at, decision) VALUES ('call', 'run', ?, 'denied')",
+                           (time.time(),))
+            ledger.execute("INSERT INTO plans (id, status, created) VALUES ('plan', 'approved', ?)", (time.time(),))
+        Path(self.env["FLEETWRIGHT_CONFIG"]).write_text(
+            '[drift.messages]\nheading = "New report ({date:%m/%d})"\n'
+            'denied = "Refusals:"\nplans = "Plan totals:"\n')
+        result = self.run_tool("--gate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r"^New report \(\d{2}/\d{2}\)\n")
+        self.assertIn("Refusals: tool 1\n", result.stdout)
+        self.assertIn("Plan totals: approved 1\n", result.stdout)
+        self.assertEqual(result.stdout.rsplit("#commit ", 1)[1], first.stdout.rsplit("#commit ", 1)[1])
 
     @unittest.skipIf(os.geteuid() == 0, "root can traverse a directory without search permission")
     def test_inaccessible_project_is_not_an_empty_scan(self):

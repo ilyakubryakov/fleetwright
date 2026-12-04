@@ -39,3 +39,13 @@ outputs, and evaluation details. It is not a sanitized export.
 `agent-ledger approval record` writes manual entries and refuses entries of
 kind `plan`. Use `agent-plan` for plan records. The summary shows each entry's
 `source` as `manual`, `agent-plan`, or `unknown` for older entries.
+Set `[ledger].summary_plan_only = true` to keep legacy dashboards limited to the
+six most recent plan approvals. This does not change stored approvals.
+
+To keep an existing ledger in place, point `state_dir` at its directory and
+leave `ledger.db`, its SQLite sidecars, and the snapshot there. Before the
+first write, make a consistent SQLite backup or stop all writers and
+checkpoint the WAL. Never copy just the main file during active WAL writes.
+The first writer adds a nullable `approvals.source` column. Older readers
+and writers that use named columns can still use the migrated file, so
+switching back need not restore an older snapshot over newer data.

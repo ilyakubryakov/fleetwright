@@ -20,6 +20,23 @@ different directory and put `$HOME/tools/bin` on `PATH` or invoke it by
 its full path. Pass the same prefix to uninstall. The config example is
 copied only if no active config exists. Uninstall keeps config and state.
 
+If another system already manages the jobs or the launcher, set the relevant
+options in your active config before running the installer.
+
+```toml
+[install]
+aliases = { notes-search = "fleet-search" }
+schedule = false
+skip_tools = ["agent"]
+```
+
+By default all tools and jobs are installed and no aliases are added. Aliases
+are new names for existing Fleetwright tools, subject to the same collision
+checks as regular links. Keep alias entries until uninstall so the installer
+can identify their links. Skipping a tool leaves its existing link untouched
+on install. Disabling scheduling removes previously installed Fleetwright
+jobs without changing external units or user schedules.
+
 Scheduled jobs use the absolute Python executable recorded at install time.
 Their PATH contains only the directories of that interpreter, detected agent
 CLIs, and standard system directories. Reinstall after a Python upgrade,

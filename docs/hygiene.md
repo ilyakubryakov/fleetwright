@@ -43,9 +43,28 @@ forbidden_chars = ["\u00A0"]
 ```
 
 `--fix-style` requires explicit repository paths. It leaves fenced code
-blocks unchanged and reports any configured characters without replacements.
-`agent-drift` uses the same configuration.
+blocks unchanged by default and reports any configured characters without
+replacements. A policy can opt in to checking and fixing fenced code with
+`hygiene.scan_fenced_code = true`. `hygiene.normalize_pairs = true` applies
+configured replacements to the comparison without editing either file.
+If a replacement would create a Markdown list marker,
+`hygiene.move_leading_chars` can list the source character. In prose the
+replacement moves to the end of the preceding line, or is omitted after a
+blank line, heading, or fence. The first line and code use direct substitution.
+`agent-drift` uses the same policy.
+
+The `[drift]` table can add literal directory prefixes to inline-path
+references with `extra_path_roots` and literal phrases before stale dates
+with `extra_date_markers`. Defaults recognize common project directories
+and the phrases "last updated" and "as of". Repository keys are normally
+relative to the project root. `bare_repo_groups` uses only the folder name
+in named top-level groups. When reusing a ledger from a previous installation,
+set `style_finding_suffix` to match its style finding text after the path.
+Changing either identity setting can make old findings appear new.
 
 `agent-drift --gate` exits 0 with new findings and a `#commit` JSON payload,
 1 when there is nothing new, or 2 for an error. Pass only the JSON to
-`agent-drift --commit` once the downstream report succeeds.
+`agent-drift --commit` once the downstream report succeeds. Customize human
+report labels via `drift.messages.heading` (which accepts `{date:%Y-%m-%d}`),
+`drift.messages.denied` and `drift.messages.plans`. This does not change
+the payload or the ledger keys.

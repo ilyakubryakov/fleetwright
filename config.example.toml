@@ -9,14 +9,58 @@
 # search_excludes = { vault = ["Private"], documents = ["Archive"] } # Relative paths.
 # default_agent = "claude"                    # agent --set updates this key.
 # smoke_suites = ["~/Projects/sample/evals/claude.toml"]
-# plan_scope_repos = { claude = ["~/Projects/sample"] }    # Optional scope-matching allowlist.
 # plan_path = "/usr/local/bin:/usr/bin:/bin"  # Otherwise capture PATH at proposal.
 #
+# [install]
+# aliases = { notes-search = "fleet-search" }
+# schedule = false                           # Retain an external scheduler.
+# skip_tools = ["agent"]                     # Retain an external launcher.
+#
+# [plan]
+# notify_command = ["~/bin/approval-notifier"] # JSON on stdin. Exit 0 means delivered.
+# require_notify = true                      # Require the proposal's --notify flag.
+# require_code = true                        # Require --code rather than a terminal prompt.
+# allowed_channels = ["terminal", "relay"]   # Also makes approve --channel required.
+# allowed_reject_actors = ["owner", "local-cli", "relay"]
+# scope_repos = { claude = ["~/Projects/sample"] }
+# secret_dir = "~/.config/local-approvals"   # Contains secret and spent. Guard both.
+# snapshot = "full-tree"                      # Include ignored files, or use the default "selected".
+# recheck_snapshot = true                    # Recheck before each step and verification.
+#
+# [plan.messages]
+# status = "State: {status}"                 # Only human-facing text. JSON is unchanged.
+#
+# [evals]
+# bash_policy = "read-only"                   # Opt-in Claude Bash(safe) filter. Default: "record".
+#
+# [smoke]
+# busy_command = ["~/bin/check-busy"]         # Exits 0 when busy, 1 when free.
+# gate_command = ["~/bin/start-background"]  # Receives the complete smoke --run argv.
+# notify_command = ["~/bin/report-smoke"]     # Failure report as JSON on stdin.
+#
+# [drift]
+# bare_repo_groups = ["labs"]
+# extra_path_roots = ["operations"]
+# extra_date_markers = ["reviewed on"]
+# style_finding_suffix = "contains a disallowed space"
+#
+# [drift.messages]
+# heading = "New findings ({date:%Y-%m-%d}):"
+# denied = "Denied calls this week:"
+# plans = "Plans this week:"
+#
 # [hygiene]
-# forbidden_chars = ["\u00A0"]                # Opt-in. Empty by default.
+# forbidden_chars = ["\u00A0", "\u2012"]      # Opt-in. Empty by default.
+# scan_fenced_code = true                    # Default: skip Markdown fences.
+# normalize_pairs = true                     # Apply replacements when comparing pairs.
+# move_leading_chars = ["\u2012"]             # Avoid creating list syntax with a replacement.
 #
 # [hygiene.replacements]
-# "\u00A0" = " "                              # Applied by --fix-style outside fenced code.
+# "\u00A0" = " "                              # Applied by --fix-style.
+# "\u2012" = "-"
+#
+# [ledger]
+# summary_plan_only = true                   # Only plan approvals in summary.
 #
 # [agents]                                   # When present, replaces the default launcher list.
 # claude = "claude"                          # Executable name or absolute path, no arguments.
@@ -31,12 +75,29 @@
 # api = "ollama"                              # Or "openai" with a /v1 base or /embeddings URL.
 # key_env = "FLEET_EMBEDDING_KEY"              # Optional bearer token environment variable.
 # query_prefix = ""                          # Optional model-specific instruction for queries.
+# query_timeout_saved_seconds = 4            # Short timeout for interactive search.
+# unload_after_index = true                  # Release the Ollama model after indexing.
+#
+# [search]
+# busy_command = ["~/bin/check-busy"]
+# busy_reason = "foreground work"
+# idle_io = true                             # Request idle I/O scheduling on Linux.
+# open_command = ["~/bin/open-note"]          # Receives the selected file path.
+# state_dir = "~/.local/state/fleetwright/search"
+# prefix_rules = { "^(?=.{6,}$).*" = 2 }
+# credential_terms = ["access phrase"]
+# credential_reference_patterns = ['see\s']
 #
 # [local_models.workbench]
 # endpoint = "http://localhost:8090/v1"        # Base or full /models URL.
 # key_env = "FLEET_MODEL_KEY"                  # Optional bearer token environment variable.
+# key_file = "~/.config/example/model-token"  # Alternative to key_env.
 #
 # [budget]
 # codex = true                               # Read signed-in Codex quota through its app-server.
 # command = ["my-quota-adapter", "--json"]     # Optional command returning timestamped quota windows.
 # max_age_seconds = 300                       # See docs/budgets.md for the JSON contract.
+# provider_cache_files = { claude = "quota-panel/claude.json" }
+# local_cache_file = "quota-panel/model-probes.json"
+# preference_hint = "Prefer {agent} for delegated work."
+# hint_lines = ["Use local models for routine work."]

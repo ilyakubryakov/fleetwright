@@ -148,6 +148,36 @@ class AgentDocsCheck(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("\u00a0", (root / "CLAUDE.md").read_text())
 
+    def test_opt_in_fenced_scan_and_leading_relocation_match_compatibility_policy(self):
+        root = self.repo(
+            "\u2014 First line\r\n# T\r\n\u2014 After heading\r\nPrevious prose\r\n"
+            "  \u2014 Continuation\r\n\r\n\u2014 After blank\r\n"
+            "```text\r\n\u0451\r\n\u2014 Sample\r\n```\r\n\u2014 After fence\r\n",
+            "# T\r\n",
+        )
+        options = STYLE.replace("[hygiene]\n",
+                                '[hygiene]\nscan_fenced_code = true\nmove_leading_chars = ["\\u2014"]\n')
+        found = run("--json", root, config=options)
+        self.assertEqual(found.returncode, 1, found.stderr)
+        self.assertTrue(any(f.get("text") == "... 2 more lines" for f in json.loads(found.stdout)))
+        fixed = run("--fix-style", "--json", root, config=options)
+        self.assertEqual(fixed.returncode, 0, fixed.stderr)
+        self.assertEqual(json.loads(fixed.stdout)[0]["fixed"], 7)
+        self.assertEqual((root / "CLAUDE.md").read_bytes(),
+                         ("- First line\r\n# T\r\nAfter heading\r\nPrevious prose -\r\n"
+                          "  Continuation\r\n\r\nAfter blank\r\n"
+                          "```text\r\n\u0435\r\n- Sample\r\n```\r\nAfter fence\r\n").encode())
+
+    def test_normalize_pairs_treats_configured_replacements_as_equivalent(self):
+        root = self.repo("# T\n## Caf\u00e9 menu\n", "# T\n## Cafe menu\n")
+        options = ('[hygiene]\nforbidden_chars = ["\\u00E9"]\n'
+                   '[hygiene.replacements]\n"\\u00E9" = "e"\n')
+        before = run("--json", root, config=options)
+        self.assertIn("pair", {f["check"] for f in json.loads(before.stdout)})
+        after = run("--json", root, config=options.replace("[hygiene]\n", "[hygiene]\nnormalize_pairs = true\n"))
+        self.assertEqual(after.returncode, 1, after.stderr)
+        self.assertEqual([f["check"] for f in json.loads(after.stdout)], ["style"])
+
     def test_heading_in_code_block_ignored_and_missing_dir(self):
         root = self.repo("# x\n## A\n```\n## not a heading\n```\n", "# x\n## A\n")
         self.assertEqual(run(root).returncode, 0)
