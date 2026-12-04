@@ -78,7 +78,7 @@ READ_PROGRAMS = {
     "hostname": "fs",
     "readlink": "femnqsv",
     "realpath": "emsqLP --canonicalize-existing --canonicalize-missing",
-    "tree": "aAdfFilnpsu --dirsfirst --noreport",
+    "tree": "aAdfFinpsu --dirsfirst --noreport",
     "cut": "s --complement",
     "basename": "az",
     "dirname": "z",
@@ -229,11 +229,17 @@ def safe_bash(command, cwd):
                 # everything a listed program can read through a repository configuration.
                 value = arg.partition("=")[2] if arg.startswith("--") and "=" in arg else arg
                 target = Path(value).expanduser()
-                candidates = [base / target] + [Path(match) for match in
-                              glob.glob(str(base / target)) if glob.has_magic(value)]
-                if glob.has_magic(value) and (value.startswith("-") or
-                                             any(match.name.startswith("-") for match in candidates[1:])):
-                    return False
+                candidates = [base / target]
+                if glob.has_magic(value):
+                    if value.startswith("-"):
+                        return False
+                    for match in glob.iglob(os.path.expanduser(value), root_dir=base):
+                        candidate = base / match
+                        # A glob can produce an option, even when its basename looks safe.
+                        if match.startswith("-") or (candidate.is_relative_to(base) and
+                                                     candidate.relative_to(base).as_posix().startswith("-")):
+                            return False
+                        candidates.append(candidate)
                 if git_dir is not None and value != git_dir:
                     candidates += [(base / git_dir) / candidate.relative_to(base) for candidate in candidates
                                    if not target.is_absolute() and candidate.is_relative_to(base)]

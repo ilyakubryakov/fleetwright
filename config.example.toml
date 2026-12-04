@@ -18,6 +18,7 @@
 #
 # [plan]
 # notify_command = ["~/bin/approval-notifier"] # JSON on stdin. Exit 0 means delivered.
+# notify_env_passthrough = []                 # Extra caller marker names to keep.
 # require_notify = true                      # Require the proposal's --notify flag.
 # require_code = true                        # Require --code rather than a terminal prompt.
 # allowed_channels = ["terminal", "relay"]   # Also makes approve --channel required.

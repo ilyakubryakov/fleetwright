@@ -74,6 +74,8 @@ Helper output is discarded and delivery errors do not fall back to the terminal.
 Use an absolute path for the helper. Normal delivery starts in the account's
 home with a limited environment and the absolute entries from configured
 `plan_path` or the system default PATH, never the caller's PATH.
+To forward caller-supplied marker variables to the notifier, list their exact
+names in `plan.notify_env_passthrough`. The list is empty by default.
 Use `plan.require_notify`, `plan.require_code` and `plan.allowed_channels`
 to require the flags and restrict approval channels. Use
 `plan.allowed_reject_actors` to constrain explicit rejection actors.

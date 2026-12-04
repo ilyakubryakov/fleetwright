@@ -144,13 +144,26 @@ class PlanIsolation(TemporaryHome):
         self.assertFalse(state.exists())
 
     def test_normal_notification_uses_configured_path_and_not_caller_python(self):
-        with (patch.dict(os.environ, {"PATH": "/caller", "PYTHONPATH": "/caller", "HOME": "/caller"}, clear=True),
+        with (patch.dict(os.environ, {"PATH": "/caller", "PYTHONPATH": "/caller", "HOME": "/caller",
+                                      "TASK_MARKER": "background"}, clear=True),
               patch.object(plan, "REAL_HOME", self.account),
+              patch.object(plan, "OPTIONS", {}),
               patch.object(plan, "settings", return_value={"plan_path": "/trusted/bin:relative:"})):
             env = plan.notification_env()
         self.assertEqual(env["HOME"], str(self.account))
         self.assertEqual(env["PATH"], "/trusted/bin")
         self.assertNotIn("PYTHONPATH", env)
+        self.assertNotIn("TASK_MARKER", env)
+
+    def test_normal_notification_passes_only_configured_markers(self):
+        options = {"notify_env_passthrough": ["TASK_MARKER", "SECOND_MARKER", "UNSET_MARKER"]}
+        caller = {"TASK_MARKER": "background", "SECOND_MARKER": "", "OTHER_MARKER": "private",
+                  "PYTHONPATH": "/caller"}
+        with (patch.dict(os.environ, caller, clear=True), patch.object(plan, "OPTIONS", options)):
+            env = plan.notification_env()
+        self.assertEqual({name: env[name] for name in caller if name in env},
+                         {"TASK_MARKER": "background", "SECOND_MARKER": ""})
+        self.assertNotIn("UNSET_MARKER", env)
 
     def test_opt_in_refuses_account_resources_and_linked_test_files(self):
         self.assertFalse(self.prepare(FLEETWRIGHT_PLAN_TEST="1")[0]["require_code"])
@@ -222,6 +235,24 @@ class BashOptions(TemporaryHome):
                             f"git log {guards} --output=fixture", f"git log -p -- {guards}"):
                 with self.subTest(command=command):
                     self.assertFalse(evals.safe_bash(command, self.root))
+
+    def test_globs_reject_dash_prefixed_first_components(self):
+        repo = self.root / "sample"
+        for directory in ("ordinary", "-O."):
+            (repo / directory).mkdir(parents=True)
+            (repo / directory / "x").touch()
+        with patch.object(evals, "projects_root", return_value=self.root):
+            self.assertTrue(evals.safe_bash("git grep hello ord*/x", repo))
+            for pattern in ("*/x", "./*/x", f"{repo}/*/x"):
+                with self.subTest(pattern=pattern):
+                    self.assertFalse(evals.safe_bash(f"git grep hello {pattern}", repo))
+            self.assertFalse(evals.safe_bash("cd sample && git grep hello */x", self.root))
+
+    def test_tree_does_not_allow_following_symlinks(self):
+        with patch.object(evals, "projects_root", return_value=self.root):
+            self.assertTrue(evals.safe_bash("tree -a", self.root))
+            self.assertFalse(evals.safe_bash("tree -l", self.root))
+            self.assertFalse(evals.safe_bash("tree -al", self.root))
 
     def test_read_and_find_allowlists_refuse_unknown_options_and_credentials(self):
         (self.root / "-rm").touch()

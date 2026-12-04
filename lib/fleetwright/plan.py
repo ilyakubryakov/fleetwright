@@ -426,6 +426,9 @@ def notification_env():
     """Do not resolve a trusted helper or its interpreter on the caller's PATH."""
     env = {k: os.environ[k] for k in ("LANG", "LC_ALL", "DISPLAY", "WAYLAND_DISPLAY",
                                      "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
+    passthrough = OPTIONS.get("notify_env_passthrough", [])
+    if isinstance(passthrough, list):
+        env.update({k: os.environ[k] for k in passthrough if isinstance(k, str) and k in os.environ})
     account = pwd.getpwuid(os.getuid())
     paths = [entry for entry in settings().get("plan_path", os.defpath).split(os.pathsep)
              if os.path.isabs(entry)]
