@@ -34,21 +34,26 @@ agent-plan run PLAN_ID
 An approval binds the commands, the displayed PATH and the repository
 fingerprint and is usable once within an hour. `--steps 1,3` approves only
 selected steps. Command plans capture the proposing process's PATH unless
-`plan_path` is set in Fleetwright's config. The executor looks up Bash on
-that PATH before consuming the approval, and uses the same PATH for commands
-and verifications. Relative entries are relative to the plan's repository.
+`plan_path` is set in Fleetwright's config. For agent-proposed plans, set
+`plan_path` to a short list of trusted absolute directories that includes Bash.
+The review shows one PATH entry per line and limits the PATH section to 8192
+characters, separate from the 3800-character plan limit. The executor looks
+up Bash on that PATH before consuming the approval and uses the same PATH for
+commands and verifications. Relative and empty entries use the plan directory.
 Propose again if changing the PATH or if an older proposal did not record it.
 
-The fingerprint covers tracked and non-ignored untracked working-tree files
-reported by Git, including execute bits. Ignore large generated directories
-in Git if they should not count. Outside a Git working tree (or without Git),
-the walk skips dependency directories such as `node_modules`, `target`,
+When the plan directory is the Git working-tree root, the fingerprint covers
+tracked and non-ignored untracked files reported by Git, including execute
+bits. Ignore large generated directories in Git if they should not count.
+Otherwise the snapshot walks the plan directory without applying Git ignore
+rules and skips dependency directories such as `node_modules`, `target`,
 `vendor` and `.venv`. Both modes skip top-level `history/`, Git internals
 other than local `.git/config` and `.git/hooks/` when present at the plan
 root, and `__pycache__/`. Symlinks are recorded by target string without
 following them. External and ignored target contents, submodule contents, Git
 metadata outside the plan tree, and executables outside the snapshot are not
-covered. The total file-content limit is 200 MiB.
+covered. The total file-content limit is 200 MiB. A command plan cannot be
+proposed or run if there are no eligible working-tree files or symlinks.
 
 The fingerprint is checked at proposal, approval, and immediately before the
 run, not between steps. Steps can write files for later steps to use. It
@@ -68,8 +73,11 @@ With state denied, have the agent write a draft JSON file and run
 `agent-plan propose` yourself. Protect the permission configuration from
 edits by the agent.
 
-For Claude Code, merge into trusted settings. The command rules cover the
-named invocations, and shell sandboxing backs up the file-tool restrictions.
+For Claude Code, merge into trusted `settings.json`. The Bash rules match
+the named command prefixes and the `Read` and `Edit` rules cover files under
+the state directory. The sandbox rules restrict subprocess access to that
+directory. With these settings, local Claude Code refuses to start if the
+sandbox is unavailable and cannot retry commands unsandboxed.
 See [Claude Code permissions](https://code.claude.com/docs/en/permissions)
 and [shell sandbox configuration](https://code.claude.com/docs/en/sandboxing).
 
@@ -98,15 +106,18 @@ and [shell sandbox configuration](https://code.claude.com/docs/en/sandboxing).
 For Codex, put a command rule in a trusted
 `~/.codex/rules/default.rules`. Include any absolute invocation paths you
 expose. Prefix rules apply to matched commands, not arbitrary scripts or
-interpreter invocations. See [Codex rules](https://learn.chatgpt.com/docs/agent-configuration/rules).
+interpreter invocations. See [Codex rules](https://developers.openai.com/codex/rules).
 
 ```python
 prefix_rule(pattern=["agent-plan", ["approve", "run"]], decision="forbidden")
 ```
 
-Use a Codex permission profile to deny state access. Replace the sample
-absolute path and keep shell approvals disabled for the proposing agent.
-See [Codex permission profiles](https://learn.chatgpt.com/docs/permissions).
+Use a Codex permission profile in `config.toml` to deny reads and writes to
+the state directory. Replace the sample absolute path and keep shell
+approvals disabled for the proposing agent. Do not combine
+`default_permissions` with `sandbox_mode` or `[sandbox_workspace_write]`.
+See [Codex permission profiles](https://developers.openai.com/codex/permissions)
+and the [config reference](https://developers.openai.com/codex/config-reference).
 
 ```toml
 approval_policy = "never"

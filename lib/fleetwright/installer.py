@@ -58,6 +58,7 @@ def file_owned(file, label):
 def job_path():
     commands = {*agents().values(), *DEFAULT_AGENTS}
     executables = [shutil.which(command) for command in sorted(commands)]
+    executables.append(shutil.which('pdftotext'))
     dirs = [os.path.dirname(os.path.abspath(exe)) for exe in [sys.executable, *executables] if exe]
     system = ['/usr/bin', '/bin', '/usr/sbin', '/sbin']
     if sys.platform == 'linux' and Path('/run/current-system/sw/bin').is_dir():

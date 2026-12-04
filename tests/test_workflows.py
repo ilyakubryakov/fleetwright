@@ -59,6 +59,56 @@ class SearchCLI(TemporaryHome):
         bad = self.cli('fleet-search', 'query', 'release', '--source', 'missing', '--no-save')
         self.assertEqual(bad.returncode, 2)
 
+    def test_missing_pdftotext_preserves_indexed_pdf_chunks(self):
+        docs = self.root / 'docs'
+        docs.mkdir()
+        guide, obsolete = docs / 'Guide.PDF', docs / 'Obsolete.pdf'
+        guide.write_text('The original guide describes a lighthouse.')
+        obsolete.write_text('The obsolete guide describes a waterfall.')
+        self.config.write_text('extra_search_roots = { docs = "~/docs" }\n')
+
+        tools = self.root / 'tools'
+        tools.mkdir()
+        extractor = tools / 'pdftotext'
+        extractor.write_text(f'#!{sys.executable}\nimport sys\nfrom pathlib import Path\n'
+                             'print(Path(sys.argv[-2]).read_text())\n')
+        extractor.chmod(0o700)
+        available = {**self.env, 'PATH': str(tools)}
+        unavailable = {**self.env, 'PATH': str(self.root)}
+
+        def titles(query):
+            result = self.cli('fleet-search', 'query', query, '--source', 'docs', '--no-save', '--json', env=unavailable)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return [match['title'] for match in json.loads(result.stdout)['results']]
+
+        indexed = self.cli('fleet-search', 'index', env=available)
+        self.assertEqual(indexed.returncode, 0, indexed.stderr)
+        self.assertEqual(titles('lighthouse'), ['Guide'])
+        self.assertEqual(titles('waterfall'), ['Obsolete'])
+        guide.write_text('The revised guide describes a telescope instead.')
+        obsolete.unlink()
+        (docs / 'Draft.pdf').write_text('The new draft describes a lantern.')
+        (docs / 'Notes.md').write_text('# Notes\n\nText indexing still works for the harbor.')
+
+        rebuilt = self.cli('fleet-search', 'index', '--full', env=unavailable)
+        self.assertNotEqual(rebuilt.returncode, 0)
+        self.assertIn('rebuild deferred', rebuilt.stderr)
+        self.assertEqual(titles('lighthouse'), ['Guide'])
+        deferred = self.cli('fleet-search', 'index', env=unavailable)
+        self.assertEqual(deferred.returncode, 0, deferred.stderr)
+        self.assertEqual(deferred.stderr.count('pdftotext is unavailable'), 1)
+        self.assertEqual(json.loads(deferred.stdout)['pdfs_deferred'], 2)
+        self.assertEqual(titles('lighthouse'), ['Guide'])
+        self.assertEqual(titles('waterfall'), [])
+        self.assertEqual(titles('lantern'), [])
+        self.assertEqual(titles('harbor'), ['Notes'])
+
+        resumed = self.cli('fleet-search', 'index', env=available)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(titles('lighthouse'), [])
+        self.assertEqual(titles('telescope'), ['Guide'])
+        self.assertEqual(titles('lantern'), ['Draft'])
+
     def test_openai_protocol_sorts_response_and_checks_dimensions(self):
         with patch.dict(os.environ, {'TEST_MODEL_KEY': 'fixture-value'}):
             embedder = search.Embedder('http://localhost/v1', 'test-embed', 2, 'openai', 'TEST_MODEL_KEY')
@@ -112,9 +162,14 @@ class StateAndDocs(TemporaryHome):
         self.assertIn('review aid, not a security boundary', doc.split('```mermaid')[0])
         claude = json.loads(doc.split('```json\n')[1].split('```')[0])
         self.assertTrue({'Bash(agent-plan approve *)', 'Bash(agent-plan run *)'} <= set(claude['permissions']['deny']))
+        self.assertTrue(claude['sandbox']['enabled'])
+        self.assertTrue(claude['sandbox']['failIfUnavailable'])
+        self.assertFalse(claude['sandbox']['allowUnsandboxedCommands'])
         self.assertEqual(claude['sandbox']['filesystem']['denyRead'], claude['sandbox']['filesystem']['denyWrite'])
         codex = tomllib.loads(doc.split('```toml\n')[1].split('```')[0])
         profile = codex['permissions'][codex['default_permissions']]
+        self.assertEqual(codex['approval_policy'], 'never')
+        self.assertEqual(profile['extends'], ':workspace')
         self.assertEqual(set(profile['filesystem'].values()), {'deny'})
         self.assertIn('pattern=["agent-plan", ["approve", "run"]], decision="forbidden"', doc)
         self.assertFalse((ROOT / 'TODO.md').exists())
@@ -257,6 +312,58 @@ class PlanTests(TemporaryHome):
         self.assertEqual(run.returncode, 1)
         self.assertIn('repository changed', run.stderr)
 
+    @unittest.skipUnless(shutil.which('git'), 'requires Git')
+    def test_parent_git_ignore_does_not_hide_plan_scripts(self):
+        for parent_name, ignore, relative in (('outer', '*\n', 'project'), ('build-root', 'build/\n', 'build/project')):
+            with self.subTest(ignore=ignore):
+                parent = self.root / parent_name
+                self.repo = parent / relative
+                self.repo.mkdir(parents=True)
+                subprocess.run(['git', 'init', '--template='], cwd=parent, check=True, capture_output=True)
+                (parent / '.gitignore').write_text(ignore)
+                script = self.repo / 'task.sh'
+                script.write_text('printf original > ran.txt\n')
+                plan_id = self.proposed([{'command': 'bash ./task.sh'}])
+                approved = self.approve(plan_id)
+                self.assertEqual(approved.returncode, 0, approved.stderr)
+                script.write_text('printf changed > ran.txt\n')
+                run = self.cli('agent-plan', 'run', plan_id)
+                self.assertEqual(run.returncode, 1)
+                self.assertIn('repository changed', run.stderr)
+                self.assertFalse((self.repo / 'ran.txt').exists())
+
+    def test_zero_file_snapshot_refuses_proposal(self):
+        (self.repo / 'README.md').unlink()
+        (self.repo / 'history').mkdir()
+        (self.repo / 'history/ignored.txt').touch()
+        self.plan_file.write_text(json.dumps({'agent': 'claude', 'repo': str(self.repo), 'title': 'Fixture',
+                                              'steps': [{'command': 'true'}]}))
+        result = self.cli('agent-plan', 'propose', self.plan_file)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('fingerprint covers zero working-tree files', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertEqual(self.cli('agent-plan', 'list').stdout, '')
+
+    @unittest.skipUnless(shutil.which('git'), 'requires Git')
+    def test_git_metadata_does_not_make_an_empty_worktree_eligible(self):
+        (self.repo / 'README.md').unlink()
+        subprocess.run(['git', 'init', '--template='], cwd=self.repo, check=True, capture_output=True)
+        self.assertTrue((self.repo / '.git/config').is_file())
+        with self.assertRaisesRegex(ValueError, 'fingerprint covers zero working-tree files'):
+            plan.repo_state(self.repo)
+
+    def test_zero_file_snapshot_refuses_run_without_spending_approval(self):
+        plan_id = self.proposed([{'command': 'touch ran.txt'}])
+        approved = self.approve(plan_id)
+        self.assertEqual(approved.returncode, 0, approved.stderr)
+        (self.repo / 'README.md').unlink()
+        run = self.cli('agent-plan', 'run', plan_id)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn('fingerprint covers zero working-tree files', run.stderr)
+        self.assertNotIn('Traceback', run.stderr)
+        self.assertFalse((self.repo / 'ran.txt').exists())
+        self.assertFalse((self.state / 'plan-private/spent').exists())
+
     def test_step_output_can_be_verified_and_used_by_later_steps(self):
         plan_id = self.proposed([{'command': "printf 'ready\\n' > generated.txt",
                                   'verify': 'test -s generated.txt'},
@@ -352,13 +459,30 @@ class PlanTests(TemporaryHome):
         plan_id = self.proposed([{'command': 'fixture-command', 'verify': 'command -v fixture-command'}],
                                 env={'PATH': str(tools)})
         preview = self.cli('agent-plan', 'show', plan_id)
-        self.assertIn(f'PATH: {tools}', preview.stdout)
+        self.assertIn(f'PATH:\n  {tools}\n', preview.stdout)
         self.assertEqual(self.approve(plan_id).returncode, 0)
         result = self.cli('agent-plan', 'run', plan_id, env={**self.env, 'PATH': str(self.root)})
         self.assertEqual(result.returncode, 0, result.stderr)
         step, = json.loads(result.stdout)['steps']
         self.assertEqual(step['output'], 'fixture-command output\n')
         self.assertEqual(step['verify_output'], str(executable) + '\n')
+
+    def test_path_entries_have_a_separate_review_limit(self):
+        entries = [f'/synthetic/{n:04d}/bin' for n in range(250)]
+        command = {'command': 'true'}
+        path = os.pathsep.join([*entries, ''])
+        self.assertGreater(len(path), plan.MESSAGE_LIMIT)
+        plan_id = self.proposed([command], config={'plan_path': path})
+        preview = self.cli('agent-plan', 'show', plan_id)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        shown = preview.stdout.split('PATH:\n', 1)[1].splitlines()
+        self.assertEqual(shown[:len(entries) + 1], [*(f'  {entry}' for entry in entries),
+                                                   '  (empty entry, uses the plan directory)'])
+        self.assertEqual(self.approve(plan_id).returncode, 0)
+        with self.assertRaisesRegex(SystemExit, 'PATH does not fit its own limit'):
+            self.proposed([command], config={'plan_path': os.pathsep.join(entries * 2)})
+        with self.assertRaisesRegex(SystemExit, 'plan does not fit one message'):
+            self.proposed([{'command': 'true ' + 'x' * plan.MESSAGE_LIMIT}], config={'plan_path': path})
 
     def test_path_override_and_missing_bash_do_not_spend_approval(self):
         tools = self.root / 'tools'
@@ -388,6 +512,14 @@ class PlanTests(TemporaryHome):
 
 
 class InstallAndGate(TemporaryHome):
+    def test_job_path_includes_optional_pdf_extractor_directory(self):
+        tools = self.root / 'pdf-tools'
+        tools.mkdir()
+        with patch.dict(os.environ, {'PATH': str(tools)}), patch.object(installer, 'agents', return_value={}):
+            self.assertNotIn(str(tools), installer.job_path().split(os.pathsep))
+            (tools / 'pdftotext').touch(mode=0o700)
+            self.assertIn(str(tools), installer.job_path().split(os.pathsep))
+
     def test_installer_is_dry_idempotent_and_preserves_config(self):
         prefix = self.root / 'tools'
         opts = ['--prefix', str(prefix)]

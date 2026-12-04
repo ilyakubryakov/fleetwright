@@ -32,6 +32,7 @@ MAX_STEPS = 20
 MAX_TRIES = 3
 SCOPE_REPOS = settings().get("plan_scope_repos", {})
 MESSAGE_LIMIT = 3800
+PATH_LIMIT = 8192
 OUTPUT_LIMIT = 20000
 
 
@@ -118,9 +119,11 @@ def snapshot_paths(root):
     if git:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         argv = [os.path.abspath(git), "-c", "core.fsmonitor=false"]
-        check = subprocess.run([*argv, "rev-parse", "--is-inside-work-tree"],
+        check = subprocess.run([*argv, "rev-parse", "--show-toplevel"],
                                cwd=root, env=env, capture_output=True, timeout=30)
-        if check.stdout.strip() == b"true" and check.returncode == 0:
+        # A parent worktree's ignore rules can hide the entire plan directory.
+        top = check.stdout.removesuffix(b"\n")
+        if check.returncode == 0 and top and Path(os.fsdecode(top)).resolve() == root:
             files = subprocess.run([*argv, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                                    cwd=root, env=env, capture_output=True, timeout=30)
             if files.returncode:
@@ -147,7 +150,7 @@ def repo_state(repo):
             paths.add(hooks)
         elif hooks.is_dir():
             paths.update(walk_files(hooks, lambda relative: "__pycache__" in relative.parts))
-    total = 0
+    total = covered = 0
     for path in sorted(paths):
         # A tracked file can now be underneath a replacement symlink. Never follow it.
         if path.parent.resolve() != path.parent:
@@ -156,7 +159,8 @@ def repo_state(repo):
             mode = path.lstat().st_mode
         except (FileNotFoundError, NotADirectoryError):
             continue
-        relative = os.fsencode(path.relative_to(root))
+        local = path.relative_to(root)
+        relative = os.fsencode(local)
         if stat.S_ISLNK(mode):
             digest.update(b"L\0" + relative + b"\0" + os.fsencode(os.readlink(path)) + b"\0")
         elif stat.S_ISREG(mode):
@@ -168,6 +172,13 @@ def repo_state(repo):
                         raise ValueError("plan repository exceeds the 200 MiB snapshot limit")
                     content.update(data)
             digest.update(b"F\0" + relative + b"\0" + bytes([mode & 0o111]) + content.digest())
+        else:
+            continue
+        if local.parts[0] != ".git":
+            covered += 1
+    if not covered:
+        raise ValueError("the repository fingerprint covers zero working-tree files; "
+                         "add a snapshot-eligible file and propose again")
     return digest.hexdigest()
 
 
@@ -202,6 +213,11 @@ def single_line(value, label, *, required=False):
         raise ValueError(f"{label} must be a single-line string without control characters")
     if required and not value.strip():
         raise ValueError(f"{label} must not be empty")
+
+
+def describe_path(path):
+    entries = path.split(os.pathsep) if path is not None else ["(not recorded; propose again)"]
+    return "\n".join(["PATH:", *(f"  {entry or '(empty entry, uses the plan directory)'}" for entry in entries)])
 
 
 def validate(plan, *, recorded=False):
@@ -251,6 +267,9 @@ def validate(plan, *, recorded=False):
         elif "path" not in plan:
             raise ValueError("no PATH was recorded; propose the plan again")
         single_line(plan["path"], "PATH")
+        if len(describe_path(plan["path"])) > PATH_LIMIT:
+            raise ValueError(f"the recorded PATH does not fit its own limit ({PATH_LIMIT} characters); "
+                             "set a shorter plan_path and propose again")
     for n, step in enumerate(plan["steps"], 1):
         if not isinstance(step, dict):
             raise ValueError(f"step {n} must be an object")
@@ -263,7 +282,7 @@ def validate(plan, *, recorded=False):
             if step.get("risk", "medium") not in ("low", "medium", "high"):
                 raise ValueError(f"step {n}: risk is low, medium or high")
     plan["prod"] = bool(plan.get("prod", True))
-    if len(describe(plan, "x" * 40, code="000000")) > MESSAGE_LIMIT:
+    if len(describe(plan, "x" * 40, code="000000", include_path=False)) > MESSAGE_LIMIT:
         # The owner must see every command the code approves: split a longer plan.
         raise ValueError(f"the plan does not fit one message ({MESSAGE_LIMIT} characters); split it")
     return plan
@@ -285,7 +304,7 @@ def load(db, plan_id):
                   "approved_at": row[5], "created": row[6], "approval_mac": extra[0], "repo_state": extra[1]}
 
 
-def describe(plan, plan_id, state=None, code=None):
+def describe(plan, plan_id, state=None, code=None, *, include_path=True):
     lines = [f"Approval code: {code} (expires in 2 hours)"] if code else []
     lines += [f"Plan {plan_id}: {plan['title']}", f"Directory: {plan['repo']}",
               f"Agent: {plan['agent']}  Production: {plan['prod']}"]
@@ -302,7 +321,6 @@ def describe(plan, plan_id, state=None, code=None):
         if state:
             lines.append(f"Status: {state['status']}")
         return "\n".join(lines)
-    lines.append(f"PATH: {plan.get('path', '(not recorded; propose again)')}")
     for n, step in enumerate(plan["steps"], 1):
         flags = [step.get("risk", "medium")]
         if step.get("reversible") is False:
@@ -315,6 +333,8 @@ def describe(plan, plan_id, state=None, code=None):
             lines.append(f"   rollback: {step['rollback']}")
     if state:
         lines.append(f"Status: {state['status']}")
+    if include_path:
+        lines += ["", describe_path(plan.get("path"))]
     return "\n".join(lines)
 
 
@@ -346,6 +366,7 @@ def cmd_propose(args):
         plan = validate(json.loads(raw))
     except (ValueError, json.JSONDecodeError) as error:
         sys.exit(f"agent-plan: {error}")
+    fingerprint = "scope" if plan.get("kind") == "scope" else repo_state(plan["repo"])
     lock = L.writer_lock()
     db = connect()
     plan_id = f"{re.sub(r'[^a-z0-9]', '', plan['agent'].lower())[:12]}-{time.strftime('%m%d-%H%M%S')}-{secrets.token_hex(2)}"
@@ -355,7 +376,7 @@ def cmd_propose(args):
                   VALUES (?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, ?, ?)""",
                (plan_id, plan["agent"], plan["repo"], plan["title"], now, now, canonical(plan),
                 json.dumps(plan, ensure_ascii=False), code_hash(plan_id, canonical(plan), code), int(plan["prod"]),
-                "scope" if plan.get("kind") == "scope" else repo_state(plan["repo"])))
+                fingerprint))
     for n, step in enumerate(plan["steps"], 1):
         command = step["title"] if plan.get("kind") == "scope" else step["command"]
         db.execute("INSERT INTO plan_steps (plan_id, n, command, hash, status) VALUES (?, ?, ?, ?, 'proposed')",

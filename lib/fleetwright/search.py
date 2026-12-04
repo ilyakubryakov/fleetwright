@@ -75,7 +75,7 @@ class Source:
 
 def default_sources():
     vault, projects = vault_path(), projects_root()
-    kinds = {'md', 'txt'} | ({'pdf'} if shutil.which('pdftotext') else set())
+    kinds = {'md', 'txt', 'pdf'}
     exclude = settings().get('search_excludes', {})
     project_excludes = set(exclude.get('projects', []))
     if vault.is_relative_to(projects):
@@ -460,10 +460,15 @@ def index(db, sources, embedder=None, full=False, log=print, should_stop=None, f
     signature = index_signature()
     if meta(db, 'signature') != signature:
         full = True
+    pdf_available = shutil.which('pdftotext') is not None
     stats = dict(files=0, changed=0, removed=0, skipped_secret=0, chunks_new=0,
-                 chunks_dropped=0, embedded=0, reused=0, errors=0, stopped=False)
+                 chunks_dropped=0, embedded=0, reused=0, errors=0, stopped=False, pdfs_deferred=0)
     started = time.monotonic()
     if full:
+        if not pdf_available and db.execute(
+                "SELECT 1 FROM files WHERE lower(path) GLOB '*.pdf' "
+                "AND EXISTS (SELECT 1 FROM chunks WHERE file_id=files.id) LIMIT 1").fetchone():
+            raise ValueError('pdftotext is unavailable; rebuild deferred to keep existing PDF chunks')
         # A fresh FTS table: no old segments survive into the rebuilt file (VACUUM at the end).
         db.execute('DROP TABLE IF EXISTS chunks_fts')
         db.execute(FTS_TABLE)
@@ -492,9 +497,14 @@ def index(db, sources, embedder=None, full=False, log=print, should_stop=None, f
                 continue
             row = db.execute('SELECT id, mtime_ns, size, sha, status, source FROM files WHERE path IN (?, ?)',
                              (key, hidden)).fetchone()
-            # Skipped files are rechecked every run: filter rules or tools (pdftotext) change.
             if row and row[5] != source.name:
                 db.execute('UPDATE files SET source=? WHERE id=?', (source.name, row[0]))
+            if not pdf_available and path.suffix.lower() == '.pdf':
+                if not stats['pdfs_deferred']:
+                    log('pdftotext is unavailable; PDF updates are deferred and existing chunks are kept.')
+                stats['pdfs_deferred'] += 1
+                continue
+            # Skipped files are rechecked every run because filter rules can change.
             if row and row[1] == st.st_mtime_ns and row[2] == st.st_size and row[4] == 'ok':
                 continue
             _index_file(db, source, path, st, row, stats)

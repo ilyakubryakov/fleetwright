@@ -38,7 +38,10 @@ indexing, it may see the previous checkpoint and refuses a detected race.
 It does not replace the results used by `open`. If no embedding endpoint is
 configured or accessible, the search remains useful with keywords alone.
 Use `index --full` to rebuild and `index --force` to bypass Ollama's loaded-model
-check. Some PDF sources require optional `pdftotext`.
+check. PDF extraction requires optional `pdftotext`. If it is unavailable,
+indexing reports that PDF updates are deferred and keeps existing chunks for
+PDFs still in scope. A full rebuild that would discard PDF chunks waits until
+the tool is available.
 
 Search filters catch some common credential patterns, not every secret. Only
 index material safe for local storage and safe to send to your configured
