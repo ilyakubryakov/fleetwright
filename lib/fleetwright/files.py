@@ -2,10 +2,27 @@
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 
+from .config import state_dir
 
-def atomic_write(path, data, *, replace=True, mode=None, parent_mode=0o777,
+
+def initialize_cli():
+    """Keep new files private and tighten existing state without creating it on reads."""
+    os.umask(0o077)
+    root = state_dir()
+    try:
+        mode = root.stat().st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(mode):
+        raise NotADirectoryError(f"state path is not a directory: {root}")
+    if stat.S_IMODE(mode) != 0o700:
+        root.chmod(0o700)
+
+
+def atomic_write(path, data, *, replace=True, mode=None, parent_mode=0o700,
                  fsync=False, fsync_parent=False, encoding='utf-8'):
     """Publish a complete file, private by default. None skips parent creation."""
     path = Path(path)

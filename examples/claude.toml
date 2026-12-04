@@ -1,6 +1,6 @@
 name = "documentation"
 agent = "claude"
-repo = "."
+repo = ".."
 
 [[scenario]]
 id = "state-confirmation"

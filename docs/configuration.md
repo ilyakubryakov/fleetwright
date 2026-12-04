@@ -17,6 +17,8 @@ prefer absolute paths for scheduled jobs. See the fully commented
 | `embedding` | Omit for keyword search. Set `endpoint` to enable it. Override `model`, `dims`, `api`, `key_env`, or `query_prefix` if needed. |
 | `local_models`, `budget` | Empty. Named model listing endpoints, optional signed-in Codex quota reads, and an external quota adapter. |
 | `plan_scope_repos`, `smoke_suites` | Empty. Explicitly opt individual repositories or eval files into these features. |
+| `plan_path` | The proposing process's PATH. Override with a colon-separated string for command plans. |
+| `hygiene` | Empty. Opt in to instruction typography checks and replacements. |
 
 `agents` replaces the launcher's default list if provided. Claude and Codex
 have special prompt and diagnostic adapters. Generic IDs get a positional

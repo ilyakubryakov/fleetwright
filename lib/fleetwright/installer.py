@@ -8,13 +8,14 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 
 if sys.version_info < (3, 11):
     sys.exit('Missing: Python 3.11+.')
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fleetwright.config import config_path, path
-from fleetwright.files import atomic_write
+from fleetwright.config import DEFAULT_AGENTS, agents, config_path, path, state_dir
+from fleetwright.files import atomic_write, initialize_cli
 
 ROOT = Path(__file__).resolve().parents[2]
 JOBS = {'ledger': ('agent-ledger', 'import'), 'search': ('fleet-search', 'index')}
@@ -54,19 +55,32 @@ def file_owned(file, label):
         return False
 
 
+def job_path():
+    commands = {*agents().values(), *DEFAULT_AGENTS}
+    executables = [shutil.which(command) for command in sorted(commands)]
+    dirs = [os.path.dirname(os.path.abspath(exe)) for exe in [sys.executable, *executables] if exe]
+    system = ['/usr/bin', '/bin', '/usr/sbin', '/sbin']
+    if sys.platform == 'linux' and Path('/run/current-system/sw/bin').is_dir():
+        system.insert(0, '/run/current-system/sw/bin')
+    return os.pathsep.join(dict.fromkeys(dirs + system))
+
+
 def schedule():
-    env = {'FLEETWRIGHT_CONFIG': str(config_path()), 'PATH': os.environ.get('PATH', os.defpath)}
+    env = {'FLEETWRIGHT_CONFIG': str(config_path()), 'PATH': job_path()}
     for key in ('XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'):
         if os.environ.get(key):
             env[key] = str(path(os.environ[key]))
     if sys.platform == 'darwin':
         prefix = HOME / 'Library/LaunchAgents'
+        logs = state_dir() / 'logs'
         for name, command in JOBS.items():
             label = f'io.fleetwright.{name}'
             argv = [sys.executable, str(ROOT / 'bin' / command[0]), command[1]]
             data = plistlib.dumps({
                 'Label': label, 'ProgramArguments': argv, 'StartInterval': 3600,
-                'RunAtLoad': True, 'EnvironmentVariables': env,
+                'RunAtLoad': True, 'EnvironmentVariables': env, 'Umask': 0o077,
+                'StandardOutPath': str(logs / f'{label}.stdout.log'),
+                'StandardErrorPath': str(logs / f'{label}.stderr.log'),
             })
             yield label, {prefix / (label + '.plist'): data}, {}
     elif sys.platform == 'linux':
@@ -78,7 +92,8 @@ def schedule():
             # The ":" command prefix disables systemd's dollar-variable substitution.
             start = 'ExecStart=:' + ' '.join(map(quote_systemd, argv))
             service_data = [MARKER, '[Unit]', f'Description=Fleetwright {name}', '',
-                            '[Service]', 'Type=oneshot', 'UMask=0077', 'Nice=10', start]
+                            '[Service]', 'Type=oneshot', 'UMask=0077', 'Nice=10',
+                            'StandardOutput=journal', 'StandardError=journal', start]
             service_data += ['Environment=' + quote_systemd(f'{key}={value}') for key, value in env.items()]
             timer_data = [MARKER, '[Unit]', f'Description=Hourly Fleetwright {name}', '',
                           '[Timer]', 'OnCalendar=hourly', 'Persistent=true',
@@ -93,8 +108,13 @@ def manage(args):
     for _, _, links in jobs:
         targets.update(links)
     if not args.uninstall:
-        for link, target in targets.items():
+        for link, target in list(targets.items()):
             if (link.exists() or link.is_symlink()) and not linked_to(link, target):
+                if link == args.prefix / 'bin/agent':
+                    print(f'Skipping {link}: already exists. Use --prefix to install the Fleetwright launcher elsewhere.',
+                          file=sys.stderr)
+                    del targets[link]
+                    continue
                 raise ValueError(f'not replacing existing {link}')
         for label, files, _ in jobs:
             for file in files:
@@ -152,24 +172,47 @@ def manage(args):
             print('Timers are installed but the systemd user manager is unavailable.', file=sys.stderr)
     elif sys.platform == 'darwin' and not args.uninstall:
         domain = f'gui/{os.getuid()}'
+        logs = state_dir() / 'logs'
+        logs.mkdir(parents=True, mode=0o700, exist_ok=True)
+        logs.parent.chmod(0o700)
+        logs.chmod(0o700)
         for label, files, _ in jobs:
             file = next(iter(files))
-            if label in changed_jobs:
-                control('launchctl', 'bootout', domain, str(file))
-            if not control('launchctl', 'print', f'{domain}/{label}') and not control(
-                    'launchctl', 'bootstrap', domain, str(file)):
-                print(f'{label} installed but not loaded. See docs/macos.md.', file=sys.stderr)
+            for kind in ('stdout', 'stderr'):
+                log = logs / f'{label}.{kind}.log'
+                log.touch(mode=0o600, exist_ok=True)
+                log.chmod(0o600)
+            activate_launch_agent(domain, label, file, changed=label in changed_jobs)
 
 
-def control(*argv):
+def activate_launch_agent(domain, label, file, *, changed):
+    service = f'{domain}/{label}'
+    if control('launchctl', 'print', service):
+        if not changed:
+            if not control('launchctl', 'kickstart', '-k', service):
+                print(f'{label} loaded but could not restart. See docs/macos.md.', file=sys.stderr)
+            return
+        control('launchctl', 'bootout', service)
+        deadline = time.monotonic() + 5
+        while control('launchctl', 'print', service, timeout=1):
+            if time.monotonic() >= deadline:
+                print(f'{label} did not unload. See docs/macos.md before retrying.', file=sys.stderr)
+                return
+            time.sleep(0.1)
+    if not control('launchctl', 'bootstrap', domain, str(file)):
+        print(f'{label} installed but not loaded. See docs/macos.md.', file=sys.stderr)
+
+
+def control(*argv, timeout=30):
     try:
-        done = subprocess.run(argv, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        done = subprocess.run(argv, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
         return done.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
 
 def main():
+    os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prefix', type=path, default=HOME / '.local', help='install entry points under PREFIX/bin')
     parser.add_argument('--uninstall', action='store_true', help='remove links and jobs, keep config and state')
@@ -185,6 +228,8 @@ def main():
         if sys.platform not in ('linux', 'darwin'):
             print('No automatic scheduling for this platform.', file=sys.stderr)
     try:
+        if not args.dry_run:
+            initialize_cli()
         manage(args)
     except (OSError, ValueError) as error:
         sys.exit(f'install.sh: {error}')

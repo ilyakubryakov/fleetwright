@@ -1,8 +1,7 @@
-"""agent-ledger: the shared journal of the owner's agents (owner decision 2026-11-29).
+"""agent-ledger: a shared journal for local agents.
 
-One SQLite file, ~/.local/state/agents/ledger.db (override: AGENT_LEDGER_DB). Only this
-tool writes it; everything else reads through `query`. Knowledge, decisions and plan
-files stay in the vault and git; this is the operational record.
+The SQLite database is <state>/ledger.db (override: AGENT_LEDGER_DB).
+Read it with `query` or the built-in reports.
 
   agent-ledger import [--days N] [--usage-backfill]
   agent-ledger usage [--days N] [--by entry|agent|repo|model|day] [--top N] [--json]
@@ -24,6 +23,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -56,7 +56,7 @@ SCHEMA = [
     "CREATE INDEX IF NOT EXISTS calls_run ON calls(run_id)",
     "CREATE INDEX IF NOT EXISTS calls_at ON calls(at)",
     """CREATE TABLE IF NOT EXISTS approvals (
-        id INTEGER PRIMARY KEY, at REAL, kind TEXT, ref TEXT, decision TEXT, by TEXT, channel TEXT, note TEXT)""",
+        id INTEGER PRIMARY KEY, at REAL, kind TEXT, ref TEXT, decision TEXT, by TEXT, channel TEXT, note TEXT, source TEXT)""",
     """CREATE TABLE IF NOT EXISTS plans (
         id TEXT PRIMARY KEY, agent TEXT, repo TEXT, title TEXT, status TEXT, created REAL, updated REAL,
         hash TEXT, file TEXT, body TEXT)""",
@@ -70,8 +70,7 @@ SCHEMA = [
         key TEXT UNIQUE)""",
     "CREATE TABLE IF NOT EXISTS imports (path TEXT PRIMARY KEY, offset INTEGER, mtime REAL, mark TEXT)",
     # One row per Claude message id across all runs: resume and fork copy history into new
-    # session files with the same message ids, so the first run that has it keeps its usage
-    # (audit 2026-12-03; the per-run table before it counted forks twice).
+    # session files with the same message ids, so the first run that has it keeps its usage.
     """CREATE TABLE IF NOT EXISTS claude_usage_messages (
         message_id TEXT PRIMARY KEY, run_id TEXT NOT NULL) WITHOUT ROWID""",
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)",
@@ -99,6 +98,8 @@ def connect(readonly=False):
         db.execute(statement)
     if "mark" not in {row[1] for row in db.execute("PRAGMA table_info(imports)")}:
         db.execute("ALTER TABLE imports ADD COLUMN mark TEXT")
+    if "source" not in {row[1] for row in db.execute("PRAGMA table_info(approvals)")}:
+        db.execute("ALTER TABLE approvals ADD COLUMN source TEXT")
     columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
     for column in TOKEN_COLUMNS:
         if column not in columns:
@@ -106,7 +107,7 @@ def connect(readonly=False):
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='claude_usage_seen'").fetchone():
         # Recount Claude usage under the global message ids on the next import. The flag is
         # committed before the old table goes, and the recount itself clears the old totals,
-        # so a stop anywhere in between still ends in one clean recount (audit 2026-12-03).
+        # so a stop anywhere in between still ends in one clean recount.
         db.execute("INSERT OR REPLACE INTO meta VALUES ('usage_recount', '1')")
         db.commit()
         db.execute("DROP TABLE claude_usage_seen")
@@ -374,7 +375,8 @@ def writer_lock():
     """One writer at a time: importers would race on the saved offsets and migrations."""
     if not DB.parent.exists():
         DB.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    lock = open(DB.with_name("write.lock"), "w")
+    lock = open(DB.with_name("write.lock"), "w", opener=lambda name, flags: os.open(name, flags, 0o600))
+    os.fchmod(lock.fileno(), 0o600)
     fcntl.flock(lock, fcntl.LOCK_EX)
     return lock
 
@@ -383,7 +385,7 @@ def started_of(path):
     """Sort key: originals before copies, then by first timestamp. A copy holds history
     of another session (a fork or resume: "forkedFrom", or lines whose sessionId is not
     the file's own; subagent transcripts too), and keeps the original's timestamps, so
-    time alone cannot order them (joint audit 2026-12-03)."""
+    time alone cannot order them."""
     copy, first = Path(path).parent.name == "subagents", None
     try:
         with open(path, "rb") as handle:
@@ -413,7 +415,7 @@ def cmd_import(args):
     codex_paths = glob.glob(CODEX_GLOB)
     if db.execute("SELECT 1 FROM meta WHERE key='usage_recount'").fetchone():
         # Only runs whose transcripts are still on disk are recounted: Claude Code prunes old
-        # transcripts, and their earlier totals must stay (joint audit 2026-12-03).
+        # transcripts, and their earlier totals must stay.
         present = importer.claude_run_ids(claude_paths)
         clear = ", ".join(f"{c}=NULL" for c in TOKEN_COLUMNS)
         for run_id in present:
@@ -438,16 +440,22 @@ def cmd_import(args):
 
 
 def snapshot(db):
-    """The consistent copy backup-system takes (a file copy of a live WAL database can
-    be torn); refreshed by any write at most once an hour."""
+    """Keep a consistent local copy of the live WAL database, at most once an hour."""
     target = DB.with_name(DB.stem + ".snapshot.db")
-    if target.exists() and time.time() - target.stat().st_mtime < 3600:
-        return
-    partial = DB.with_name(DB.stem + ".snapshot.partial")
-    partial.unlink(missing_ok=True)
-    db.execute("VACUUM INTO ?", (str(partial),))
-    os.chmod(partial, 0o600)
-    partial.replace(target)
+    if target.exists():
+        target.chmod(0o600)
+        if time.time() - target.stat().st_mtime < 3600:
+            return
+    # SQLite accepts an existing empty file. Make it private before it writes any data.
+    fd, filename = tempfile.mkstemp(prefix=f".{DB.stem}.snapshot-", dir=DB.parent)
+    partial = Path(filename)
+    try:
+        os.fchmod(fd, 0o600)
+        os.close(fd)
+        db.execute("VACUUM INTO ?", (str(partial),))
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def since(days):
@@ -566,10 +574,12 @@ def cmd_eval(args):
 
 
 def cmd_approval(args):
+    kind, ref, decision, by, channel, *note = args.rest
+    if kind.casefold() == "plan":
+        sys.exit("agent-ledger: use agent-plan to record plan approvals")
     lock = writer_lock()
     db = connect()
-    kind, ref, decision, by, channel, *note = args.rest
-    db.execute("INSERT INTO approvals (at, kind, ref, decision, by, channel, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    db.execute("INSERT INTO approvals (at, kind, ref, decision, by, channel, note, source) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual')",
                (time.time(), kind, ref, decision, by, channel, " ".join(note)[:2000]))
     db.commit()
     snapshot(db)
@@ -596,7 +606,12 @@ def cmd_summary(args):
     out["plans"] = q("""SELECT id, title, status, created FROM plans
                         WHERE status IN ('proposed', 'approved', 'running') OR updated >= ?
                         ORDER BY status IN ('proposed', 'approved', 'running') DESC, created DESC LIMIT 8""", week)
-    out["approvals"] = q("""SELECT at, ref, decision, channel FROM approvals WHERE kind = 'plan' ORDER BY at DESC LIMIT 6""")
+    # Summary is read-only and also supports ledgers not yet migrated by a writer.
+    has_source = any(col[0] == "source" for col in db.execute("SELECT * FROM approvals LIMIT 0").description)
+    source = "coalesce(source, 'unknown')" if has_source else "'unknown'"
+    include = "kind = 'plan' OR source = 'manual'" if has_source else "kind = 'plan'"
+    out["approvals"] = q(f"""SELECT at, kind, ref, decision, channel, {source} AS source
+                             FROM approvals WHERE {include} ORDER BY at DESC LIMIT 6""")
     out["denied"] = q("""SELECT r.repo AS repo, count(*) AS n FROM calls c JOIN runs r ON r.id = c.run_id
                          WHERE c.decision = 'denied' AND c.at >= ? GROUP BY r.repo ORDER BY n DESC LIMIT 6""", week)
     out["findings"] = q("SELECT id, kind, repo, text, at FROM findings WHERE status = 'open' ORDER BY at DESC LIMIT 8")
@@ -622,7 +637,7 @@ def cmd_stats(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(usage=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("import"); p.add_argument("--days", type=float, default=36500)
     p.add_argument("--usage-backfill", action="store_true", help="rescan usage for existing runs without changing calls or offsets")

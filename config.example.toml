@@ -10,6 +10,13 @@
 # default_agent = "claude"                    # agent --set updates this key.
 # smoke_suites = ["~/Projects/sample/evals/claude.toml"]
 # plan_scope_repos = { claude = ["~/Projects/sample"] }    # Optional scope-matching allowlist.
+# plan_path = "/usr/local/bin:/usr/bin:/bin"  # Otherwise capture PATH at proposal.
+#
+# [hygiene]
+# forbidden_chars = ["\u00A0"]                # Opt-in. Empty by default.
+#
+# [hygiene.replacements]
+# "\u00A0" = " "                              # Applied by --fix-style outside fenced code.
 #
 # [agents]                                   # When present, replaces the default launcher list.
 # claude = "claude"                          # Executable name or absolute path, no arguments.

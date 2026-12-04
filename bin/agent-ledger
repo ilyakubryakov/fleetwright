@@ -5,6 +5,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 try:
+    from fleetwright.files import initialize_cli
+    initialize_cli()
     from fleetwright.ledger import main
     sys.exit(main())
 except (OSError, ValueError) as error:

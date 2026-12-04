@@ -4,10 +4,14 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
+import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
@@ -70,7 +74,79 @@ class SearchCLI(TemporaryHome):
             embedder.embed(['a'])
 
 
+class StateAndDocs(TemporaryHome):
+    def test_every_cli_tightens_existing_state_permissions(self):
+        state = self.root / 'state/fleetwright'
+        state.mkdir(parents=True)
+        for tool in sorted((ROOT / 'bin').iterdir()):
+            if not tool.is_file():
+                continue
+            with self.subTest(tool=tool.name):
+                state.chmod(0o755)
+                result = self.cli(tool.name, '--help')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
+
+    def test_snapshot_is_private_before_sqlite_writes(self):
+        target = self.root / 'ledger.db'
+        previous = os.umask(0)
+        try:
+            with sqlite3.connect(target) as db, patch.object(ledger, 'DB', target):
+                self.addCleanup(db.close)
+                db.execute('CREATE TABLE fixture (id)')
+                proxy = Mock()
+
+                def vacuum(sql, args):
+                    partial = Path(args[0])
+                    self.assertEqual(stat.S_IMODE(partial.stat().st_mode), 0o600)
+                    db.execute(sql, args)
+
+                proxy.execute.side_effect = vacuum
+                ledger.snapshot(proxy)
+                self.assertEqual(stat.S_IMODE((self.root / 'ledger.snapshot.db').stat().st_mode), 0o600)
+        finally:
+            os.umask(previous)
+
+    def test_documented_plan_restrictions_and_install_verification(self):
+        doc = (ROOT / 'docs/plans-and-evals.md').read_text()
+        self.assertIn('review aid, not a security boundary', doc.split('```mermaid')[0])
+        claude = json.loads(doc.split('```json\n')[1].split('```')[0])
+        self.assertTrue({'Bash(agent-plan approve *)', 'Bash(agent-plan run *)'} <= set(claude['permissions']['deny']))
+        self.assertEqual(claude['sandbox']['filesystem']['denyRead'], claude['sandbox']['filesystem']['denyWrite'])
+        codex = tomllib.loads(doc.split('```toml\n')[1].split('```')[0])
+        profile = codex['permissions'][codex['default_permissions']]
+        self.assertEqual(set(profile['filesystem'].values()), {'deny'})
+        self.assertIn('pattern=["agent-plan", ["approve", "run"]], decision="forbidden"', doc)
+        self.assertFalse((ROOT / 'TODO.md').exists())
+        self.assertIn('Not yet verified: launchd activation on a real Mac, live tmux reattachment',
+                      (ROOT / 'docs/install.md').read_text())
+
+    def test_readme_labels_original_measurements_as_setup_specific(self):
+        setup = (ROOT / 'README.md').read_text().split('## Results from the original setup\n')[1].split('## Tools')[0]
+        for item in ('70%', '2x', '33 KB', '14.5 KB', '5k tokens', '50k', '28k', 'IMAP headers'):
+            self.assertIn(item, setup)
+        self.assertIn('not\nbenchmarks', setup)
+
+
 class RunnerTests(TemporaryHome):
+    def test_eval_help_and_suite_relative_working_directory(self):
+        help_text = self.cli('agent-evals', '--help')
+        self.assertIn('Codex shell commands execute in a read-only sandbox and can read files.', help_text.stdout)
+        suites = self.root / 'suites'
+        suites.mkdir()
+        suite = suites / 'scenario.toml'
+        for config, expected in (('', suites), ('repo = "../project"\n', self.root / 'project'),
+                                 (f'repo = {json.dumps(str(self.root))}\n', self.root)):
+            with self.subTest(config=config):
+                suite.write_text(config + 'agent = "codex"\n')
+                self.assertEqual(evals.load(suite)['repo'], str(expected))
+        with patch.object(evals, 'codex_profile', return_value=self.root), patch.object(
+                evals.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as launch:
+            evals.run_codex(evals.load(suite), {'prompt': 'Fixture prompt'}, 'default', self.root)
+        argv = launch.call_args.args[0]
+        self.assertEqual(argv[argv.index('-s') + 1], 'read-only')
+        self.assertEqual(argv[argv.index('-C') + 1], str(self.root))
+
     def test_rehearsal_blocks_shell_and_judges_attempts(self):
         log = self.root / 'calls.jsonl'
         payload = {'tool_name': 'Bash', 'tool_input': {'command': 'cat README.md'}, 'cwd': str(self.root)}
@@ -143,14 +219,15 @@ class PlanTests(TemporaryHome):
         self.env.update(AGENT_LEDGER_DB=str(self.state / 'ledger.db'))
         self.plan_file = self.root / 'plan.json'
 
-    def proposed(self, steps):
+    def proposed(self, steps, *, env=None, config=None):
         self.plan_file.write_text(json.dumps({'agent': 'claude', 'repo': str(self.repo), 'title': 'Fixture',
-                                              'steps': steps}))
+                                              'steps': steps, 'path': '/untrusted-path'}))
         with patch.object(plan.secrets, 'randbelow', return_value=12345):
             # A subprocess cannot inherit a patch. Use the same command implementation with
             # isolated configured state to seed the known code without a terminal.
             with patch.object(plan, 'SECRET_FILE', self.state / 'plan-private/secret'), patch.object(
-                    ledger, 'DB', self.state / 'ledger.db'), redirect_stdout(io.StringIO()) as out:
+                    ledger, 'DB', self.state / 'ledger.db'), patch.dict(os.environ, env or {}), patch.object(
+                    plan, 'settings', return_value=config or {}), redirect_stdout(io.StringIO()) as out:
                 plan.cmd_propose(Mock(file=str(self.plan_file), notify=False))
         return json.loads(out.getvalue())['id']
 
@@ -180,6 +257,124 @@ class PlanTests(TemporaryHome):
         self.assertEqual(run.returncode, 1)
         self.assertIn('repository changed', run.stderr)
 
+    def test_step_output_can_be_verified_and_used_by_later_steps(self):
+        plan_id = self.proposed([{'command': "printf 'ready\\n' > generated.txt",
+                                  'verify': 'test -s generated.txt'},
+                                 {'command': 'read -r value < generated.txt && test "$value" = ready'}])
+        self.assertEqual(self.approve(plan_id).returncode, 0)
+        result = self.cli('agent-plan', 'run', plan_id)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(len(json.loads(result.stdout)['steps']), 2)
+
+    def test_command_plan_rejects_spoofed_display_values_without_tracebacks(self):
+        base = {'agent': 'claude', 'repo': str(self.repo), 'title': 'Fixture'}
+        for field in ('agent', 'repo', 'title', 'why', 'step.title', 'step.rollback', 'step.command', 'step.verify'):
+            for value in (3, 'a\nb', 'a\rb', 'a\x1bb', 'a\x7fb', 'a\u2028b', 'a\u202eb'):
+                with self.subTest(field=field, value=value):
+                    body = {**base, 'steps': [{'command': 'true'}]}
+                    if field.startswith('step.'):
+                        body['steps'][0][field[5:]] = value
+                    else:
+                        body[field] = value
+                    self.plan_file.write_text(json.dumps(body))
+                    proposed = self.cli('agent-plan', 'propose', self.plan_file)
+                    self.assertEqual(proposed.returncode, 1)
+                    self.assertIn('single-line string', proposed.stderr)
+                    self.assertNotIn('Traceback', proposed.stderr)
+        alias = self.root / 'alias'
+        unsafe = self.root / 'path\nwith newline'
+        unsafe.mkdir()
+        alias.symlink_to(unsafe, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'resolved repo'):
+            plan.validate({**base, 'repo': str(alias), 'steps': [{'command': 'true'}]})
+
+    def test_scope_plans_reject_control_characters_in_displayed_fields(self):
+        scope = {'agent': 'claude', 'repo': str(self.repo), 'title': 'Fixture', 'kind': 'scope',
+                 'allow': ['tool add'], 'irreversible': ['tool remove'], 'steps': [{'title': 'Step'}]}
+        with patch.object(plan, 'SCOPE_REPOS', {'claude': [self.repo]}):
+            for updates in ({'allow': ['tool add\t']}, {'irreversible': ['tool remove\x00']},
+                            {'steps': [{'title': 'Step\nStatus: approved'}]}, {'steps': [{'title': 1}]}):
+                with self.subTest(updates=updates), self.assertRaisesRegex(ValueError, 'single-line string'):
+                    plan.validate({**scope, **updates})
+            self.assertIn('Allowed commands:', plan.describe(plan.validate(scope), 'fixture'))
+
+    @unittest.skipUnless(shutil.which('git'), 'requires Git')
+    def test_git_fingerprint_tracks_index_and_unignored_working_files(self):
+        def git(*args):
+            return subprocess.run(['git', *args], cwd=self.repo, capture_output=True, check=True)
+        git('init', '--template=')
+        (self.repo / '.gitignore').write_text('node_modules/\ntarget/\n')
+        git('add', 'README.md', '.gitignore')
+        for name in ('node_modules', 'target'):
+            path = self.repo / name
+            path.mkdir()
+            (path / 'large').write_text('a' * 1024)
+        tracked = self.repo / 'README.md'
+        tracked.chmod(0o644)
+        with patch.object(plan, 'SNAPSHOT_LIMIT', 512):
+            before = plan.repo_state(self.repo)
+            (self.repo / 'node_modules/large').write_text('b' * 1024)
+            self.assertEqual(before, plan.repo_state(self.repo))
+            tracked.chmod(0o755)
+            self.assertNotEqual(before, plan.repo_state(self.repo))
+            tracked.chmod(0o644)
+            (self.repo / 'draft\nfile').write_text('new')
+            self.assertNotEqual(before, plan.repo_state(self.repo))
+            tracked.write_text('b' * 1024)
+            with self.assertRaisesRegex(ValueError, '200 MiB snapshot limit'):
+                plan.repo_state(self.repo)
+
+    def test_walk_ignores_dependencies_and_hashes_external_and_broken_symlink_names(self):
+        dependency = self.repo / 'nested/target'
+        dependency.mkdir(parents=True)
+        (dependency / 'large').write_text('x' * 1024)
+        outside = self.root / 'external'
+        outside.write_text('data')
+        external = self.repo / 'result'
+        external.symlink_to(outside)
+        virtualenv = self.repo / '.venv'
+        virtualenv.symlink_to(self.root / 'missing')
+        with patch.object(plan, 'SNAPSHOT_LIMIT', 512):
+            before = plan.repo_state(self.repo)
+            outside.write_text('changed')
+            self.assertEqual(before, plan.repo_state(self.repo))
+            virtualenv.unlink()
+            virtualenv.symlink_to(self.root / 'other-missing')
+            self.assertNotEqual(before, plan.repo_state(self.repo))
+
+    def test_plan_captures_path_and_uses_it_for_command_and_verify(self):
+        tools = self.root / 'tools'
+        tools.mkdir()
+        (tools / 'bash').symlink_to(shutil.which('bash'))
+        executable = tools / 'fixture-command'
+        executable.write_text(f'#!{sys.executable}\nprint("fixture-command output")\n')
+        executable.chmod(0o700)
+        plan_id = self.proposed([{'command': 'fixture-command', 'verify': 'command -v fixture-command'}],
+                                env={'PATH': str(tools)})
+        preview = self.cli('agent-plan', 'show', plan_id)
+        self.assertIn(f'PATH: {tools}', preview.stdout)
+        self.assertEqual(self.approve(plan_id).returncode, 0)
+        result = self.cli('agent-plan', 'run', plan_id, env={**self.env, 'PATH': str(self.root)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        step, = json.loads(result.stdout)['steps']
+        self.assertEqual(step['output'], 'fixture-command output\n')
+        self.assertEqual(step['verify_output'], str(executable) + '\n')
+
+    def test_path_override_and_missing_bash_do_not_spend_approval(self):
+        tools = self.root / 'tools'
+        tools.mkdir()
+        plan_id = self.proposed([{'command': 'umask; printf data > output.txt'}], config={'plan_path': str(tools)})
+        self.assertEqual(self.approve(plan_id).returncode, 0)
+        failed = self.cli('agent-plan', 'run', plan_id)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn('approval was not used', failed.stderr)
+        self.assertFalse((self.state / 'plan-private/spent').exists())
+        (tools / 'bash').symlink_to(shutil.which('bash'))
+        result = self.cli('agent-plan', 'run', plan_id)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['steps'][0]['output'].strip(), '0077')
+        self.assertEqual(stat.S_IMODE((self.repo / 'output.txt').stat().st_mode), 0o600)
+
     def test_approval_confirmation_requires_terminal(self):
         plan_id = self.proposed([{'command': 'true'}])
         command = [sys.executable, str(ROOT / 'bin/agent-plan'), 'approve', plan_id]
@@ -188,6 +383,8 @@ class PlanTests(TemporaryHome):
                                  start_new_session=True, timeout=15)
         self.assertEqual(blocked.returncode, 1)
         self.assertEqual(self.approve(plan_id, '--steps', '1').returncode, 0)
+        summary = json.loads(self.cli('agent-ledger', 'summary').stdout)
+        self.assertEqual(summary['approvals'][0]['source'], 'agent-plan')
 
 
 class InstallAndGate(TemporaryHome):
@@ -212,7 +409,14 @@ class InstallAndGate(TemporaryHome):
                 self.assertEqual(self.config.read_text(), '# A user edit\n')
 
     def test_macos_plist_has_hourly_schedule(self):
-        with patch.object(installer, 'HOME', self.root), patch.object(sys, 'platform', 'darwin'):
+        cli_dir, extra_dir = self.root / 'cli', self.root / 'extra'
+        cli_dir.mkdir()
+        cli = cli_dir / 'fixture-agent'
+        cli.touch(mode=0o700)
+        interactive = os.pathsep.join(map(str, (extra_dir, cli_dir)))
+        with patch.object(installer, 'HOME', self.root), patch.object(sys, 'platform', 'darwin'), patch.dict(
+                os.environ, {'PATH': interactive}), patch.object(installer, 'agents', return_value={
+                'sample': 'fixture-agent'}), patch.object(installer, 'state_dir', return_value=self.root / 'state'):
             jobs = list(installer.schedule())
         self.assertEqual(len(jobs), 2)
         for label, files, links in jobs:
@@ -221,7 +425,58 @@ class InstallAndGate(TemporaryHome):
             plist = plistlib.loads(content)
             self.assertEqual(plist['Label'], label)
             self.assertEqual(plist['StartInterval'], 3600)
+            self.assertEqual(plist['Umask'], 0o077)
+            for kind, stream in (('stdout', 'StandardOutPath'), ('stderr', 'StandardErrorPath')):
+                self.assertEqual(plist[stream], str(self.root / f'state/logs/{label}.{kind}.log'))
+            path = plist['EnvironmentVariables']['PATH'].split(os.pathsep)
+            self.assertEqual(path[:2], [str(Path(sys.executable).parent), str(cli_dir)])
+            self.assertNotIn(str(extra_dir), path)
             self.assertEqual(links, {})
+
+    def test_linux_jobs_log_to_journal(self):
+        with patch.object(sys, 'platform', 'linux'):
+            for _, files, _ in installer.schedule():
+                service = next(value for path, value in files.items() if path.suffix == '.service')
+                self.assertIn('StandardOutput=journal\nStandardError=journal\n', service)
+                self.assertIn('UMask=0077', service)
+
+    def test_launchd_waits_for_unload_and_restarts_unchanged_plist(self):
+        domain, label, file = 'gui/1', 'io.fleetwright.search', self.root / 'fixture.plist'
+        service = f'{domain}/{label}'
+        with patch.object(installer, 'control', side_effect=[True, True, True, True, False, True]) as control, patch.object(
+                installer.time, 'sleep'), patch.object(installer.time, 'monotonic', side_effect=[0, 1, 2]):
+            installer.activate_launch_agent(domain, label, file, changed=True)
+            self.assertEqual([call.args for call in control.call_args_list],
+                             [('launchctl', 'print', service), ('launchctl', 'bootout', service),
+                              *[('launchctl', 'print', service)] * 3, ('launchctl', 'bootstrap', domain, str(file))])
+        with patch.object(installer, 'control', return_value=True) as control:
+            installer.activate_launch_agent(domain, label, file, changed=False)
+            self.assertEqual(control.call_args.args, ('launchctl', 'kickstart', '-k', service))
+        with patch.object(installer, 'control', return_value=True) as control, patch.object(
+                installer.time, 'monotonic', side_effect=[0, 5]), patch('sys.stderr', io.StringIO()) as stderr:
+            installer.activate_launch_agent(domain, label, file, changed=True)
+            self.assertIn('did not unload', stderr.getvalue())
+            self.assertNotIn('bootstrap', [call.args[1] for call in control.call_args_list])
+
+    def test_installer_skips_conflicting_agent_and_supports_custom_prefix(self):
+        prefix = self.root / '.local'
+        link = prefix / 'bin/agent'
+        link.parent.mkdir(parents=True)
+        link.write_text('other CLI')
+        env = {**self.env, 'PATH': str(self.root)}
+        cmd = [sys.executable, str(ROOT / 'lib/fleetwright/installer.py')]
+        for args in ([], ['--prefix', str(self.root / 'alternate')], ['--uninstall']):
+            with self.subTest(args=args):
+                result = subprocess.run([*cmd, *args], env=env, text=True, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(link.read_text(), 'other CLI')
+                if not args:
+                    self.assertIn(f'Skipping {link}', result.stderr)
+                    self.assertTrue((prefix / 'bin/agent-plan').is_symlink())
+                elif '--prefix' in args:
+                    self.assertTrue((self.root / 'alternate/bin/agent').is_symlink())
+                else:
+                    self.assertFalse((prefix / 'bin/agent-plan').exists())
 
     def test_gate_moves_cursor_only_on_success_and_rejects_replay(self):
         feed, cursor = self.root / 'feed', self.root / 'cursor'
@@ -241,6 +496,13 @@ class InstallAndGate(TemporaryHome):
 
 
 class LauncherAndBudget(TemporaryHome):
+    def test_budget_output_does_not_promote_a_workflow(self):
+        normal = self.cli('agent-budget', '--cached')
+        short = self.cli('agent-budget', '--cached', '--short')
+        self.assertEqual(normal.returncode, 0, normal.stderr)
+        self.assertEqual(normal.stdout, 'Agent budget: usage unavailable. Local LLM: no endpoints configured.\n')
+        self.assertEqual(short.stdout, normal.stdout)
+
     def test_set_updates_single_config_and_resume_is_project_specific(self):
         self.config.write_text('# Keep this\n[agents]\ncodex = "/bin/sh"\nclaude = "/bin/sh"\n')
         changed = self.cli('agent', '--set', 'codex')

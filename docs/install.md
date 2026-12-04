@@ -13,14 +13,21 @@ you intend to use. Ollama and `pdftotext` are optional.
 ```
 
 The default prefix is `~/.local`. Tools are symlinked into `PREFIX/bin`; an
-existing unrelated file or symlink is never replaced. Put that directory on
-`PATH`. The config example is copied to the active config path only if it
-does not exist. Reinstall after moving the checkout or changing the scheduled
-environment. When using a custom prefix, pass it again to uninstall.
-Uninstall keeps the config and state.
+existing unrelated file or symlink is never replaced. If `~/.local/bin/agent`
+belongs to another CLI, the installer skips that link and installs the other
+tools and jobs. Use `--prefix "$HOME/tools"` to install the launcher in a
+different directory and put `$HOME/tools/bin` on `PATH` or invoke it by
+its full path. Pass the same prefix to uninstall. The config example is
+copied only if no active config exists. Uninstall keeps config and state.
+
+Scheduled jobs use the absolute Python executable recorded at install time.
+Their PATH contains only the directories of that interpreter, detected agent
+CLIs, and standard system directories. Reinstall after a Python upgrade,
+moving the checkout, or changing the scheduled environment.
 
 On Linux, two systemd user timers run the ledger import and the incremental
-search index every hour. If the user manager is unavailable at install time,
+search index every hour. Their stdout and stderr go to the systemd user
+journal. If the user manager is unavailable at install time,
 the timer links remain installed for the next user session. Diagnose or
 trigger manually:
 
@@ -31,6 +38,12 @@ journalctl --user -u fleetwright-search.service
 ```
 
 On macOS, the equivalent LaunchAgents run at load and on an hourly interval.
-See [macOS notes](macos.md) if bootstrap cannot run. There is no sudo step.
+Stdout and stderr are saved separately under `<state>/logs/`.
+macOS privacy protections (TCC) can block background access to a vault under
+`~/Documents` even if it is readable in Terminal. Use a location such as
+`~/Vault` for scheduled indexing. See [macOS notes](macos.md) if bootstrap
+cannot run. There is no sudo step.
 If you use neither scheduler, you can invoke `agent-ledger import` and
 `fleet-search index` directly. Smoke and model-backed jobs are not scheduled.
+
+Not yet verified: launchd activation on a real Mac, live tmux reattachment.

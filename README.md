@@ -51,6 +51,17 @@ agent the shared workflow. [Installation](docs/install.md) explains schedules
 and prefixes. [Configuration](docs/configuration.md) covers paths, optional
 embeddings and budget adapters.
 
+## Results from the original setup
+
+These are observations from the setup Fleetwright was extracted from, not
+benchmarks or savings to expect on another installation.
+
+- About 70% of price-weighted Claude usage came from long interactive sessions, not scheduled runs.
+- The initial token count was about 2x too high until usage was deduplicated per message ID.
+- Trimming one agent's always-loaded instruction file from 33 KB to 14.5 KB cut roughly 5k tokens from every step of its sessions.
+- Moving one scheduled poll to a short "brief" profile cut its prompt prefix from about 50k to about 28k tokens.
+- A model-free gate checks IMAP headers and calls the model only when there is new mail.
+
 ## Tools
 
 | Tool | What it does | Guide |
@@ -61,7 +72,7 @@ embeddings and budget adapters.
 | `agent-budget` | Reports available subscription data and local model IDs | [Budgets and tiers](docs/budgets.md) |
 | `agent-docs-check` | Checks typography and instruction-file parity | [Instruction hygiene](docs/hygiene.md) |
 | `agent-drift` | Tracks stale instructions, missing paths, and regressions | [Instruction hygiene](docs/hygiene.md) |
-| `agent-plan` | Reviews and executes explicitly approved local commands | [Plans and evals](docs/plans-and-evals.md) |
+| `agent-plan` | Records local command review and runs approved plans. Not a security boundary. | [Plans and evals](docs/plans-and-evals.md) |
 | `agent-evals` | Runs reference scenarios and judges attempted actions | [Plans and evals](docs/plans-and-evals.md) |
 | `agent-smoke` | Runs a short scenario set after agent CLI version changes | [Plans and evals](docs/plans-and-evals.md) |
 | `agent-review` | Runs one scoped cross-review cycle | [Peer agents](docs/peer-agents.md) |

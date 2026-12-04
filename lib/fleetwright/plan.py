@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import sys
@@ -22,7 +23,8 @@ from .config import path as config_path, settings, state_dir
 
 REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 SECRET_FILE = state_dir() / "plan-private" / "secret"
-CLEAN_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+SNAPSHOT_LIMIT = 200 * 1024 * 1024
+FALLBACK_DEPS = frozenset({".venv", "venv", "node_modules", "target", "vendor", ".tox", ".nox"})
 CODE_TTL = 2 * 3600
 RUN_TTL = 3600
 STEP_TIMEOUT = 600
@@ -90,52 +92,92 @@ def spend(plan_id, approval):
     return True
 
 
+def walk_files(root, skip, skip_dirs=()):
+    for folder, dirs, names in os.walk(root, followlinks=False, onerror=raise_walk_error):
+        base = Path(folder)
+        dirs[:] = [name for name in dirs if not skip((base / name).relative_to(root))
+                   and (name not in skip_dirs or (base / name).is_symlink())]
+        for name in [*names, *(name for name in dirs if (base / name).is_symlink())]:
+            path = base / name
+            if not skip(path.relative_to(root)):
+                yield path
+
+
+def raise_walk_error(error):
+    raise error
+
+
+def snapshot_paths(root):
+    def excluded(relative):
+        return relative.parts[0] in (".git", "history") or "__pycache__" in relative.parts
+
+    # Use the caller's Git, not a program selected by the proposal. System Git is
+    # still usable when the caller's PATH has been narrowed.
+    system_path = os.pathsep.join((os.defpath, "/run/current-system/sw/bin")) if sys.platform == "linux" else os.defpath
+    git = shutil.which("git") or shutil.which("git", path=system_path)
+    if git:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        argv = [os.path.abspath(git), "-c", "core.fsmonitor=false"]
+        check = subprocess.run([*argv, "rev-parse", "--is-inside-work-tree"],
+                               cwd=root, env=env, capture_output=True, timeout=30)
+        if check.stdout.strip() == b"true" and check.returncode == 0:
+            files = subprocess.run([*argv, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                                   cwd=root, env=env, capture_output=True, timeout=30)
+            if files.returncode:
+                raise ValueError("git ls-files failed while fingerprinting the repository")
+            for name in files.stdout.split(b"\0"):
+                if name:
+                    relative = Path(os.fsdecode(name))
+                    if not excluded(relative):
+                        yield root / relative
+            return
+    yield from walk_files(root, excluded, FALLBACK_DEPS)
+
+
 def repo_state(repo):
-    """A hash of every file in the plan's repository except its audit trail (history/) and
-    .git, read directly: git itself would run the repository's own configured programs.
-    The repository scripts a plan calls must be byte-identical to approval time."""
+    """Fingerprint selected working-tree files and link names, not an execution environment."""
     digest = hashlib.sha256()
-    root = Path(repo)
+    root = Path(repo).resolve()
+    paths = set(snapshot_paths(root))
+    git_dir = root / ".git"
+    if not git_dir.is_symlink() and git_dir.is_dir():
+        paths.add(git_dir / "config")
+        hooks = git_dir / "hooks"
+        if hooks.is_symlink():
+            paths.add(hooks)
+        elif hooks.is_dir():
+            paths.update(walk_files(hooks, lambda relative: "__pycache__" in relative.parts))
     total = 0
-    for path in sorted(root.rglob("*")):
-        relative = path.relative_to(root)
-        # .git objects change with every commit, but its config and hooks decide what git
-        # runs, so they are part of the fingerprint (audit 2026-11-30).
-        if relative.parts[0] == ".git" and not (relative.parts[1:2] in (("config",), ("hooks",))):
+    for path in sorted(paths):
+        # A tracked file can now be underneath a replacement symlink. Never follow it.
+        if path.parent.resolve() != path.parent:
             continue
-        if relative.parts[0] == "history" or "__pycache__" in relative.parts:
+        try:
+            mode = path.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
             continue
-        # Links first: a link to a directory is not is_file(), and rglob does not enter it,
-        # so its content would change unseen (audit 2026-11-30).
-        if path.is_symlink():
-            target = path.resolve()
-            inside = target.relative_to(root.resolve()).parts if target.is_relative_to(root.resolve()) else None
-            # Outside, broken, or into a part the fingerprint skips (history/, .git, caches).
-            if not path.exists() or inside is None or (inside and (inside[0] in (".git", "history") or "__pycache__" in inside)):
-                # Broken, or outside the repository (it can change unseen): such a repository cannot run plans.
-                raise ValueError("plan repository has an external, broken or excluded symlink")
-            # The resolved target too: changing a link in the middle of a chain changes it.
-            digest.update(f"L {relative} -> {os.readlink(path)} = {'/'.join(inside)}\n".encode())
-            if target.is_dir():
-                continue  # its files are hashed under their real path inside the repository
-        if not path.is_file():
-            continue
-        data = path.read_bytes()
-        total += len(data)
-        if total > 200 * 1024 * 1024:
-            raise ValueError("plan repository exceeds the 200 MiB snapshot limit")
-        # The execute bits too: a hook that becomes executable starts running (review cycle 3).
-        digest.update(f"F {relative} {len(data)} {path.stat().st_mode & 0o111:o}\n".encode() + data)
+        relative = os.fsencode(path.relative_to(root))
+        if stat.S_ISLNK(mode):
+            digest.update(b"L\0" + relative + b"\0" + os.fsencode(os.readlink(path)) + b"\0")
+        elif stat.S_ISREG(mode):
+            content = hashlib.sha256()
+            with path.open("rb") as handle:
+                while data := handle.read(1024 * 1024):
+                    total += len(data)
+                    if total > SNAPSHOT_LIMIT:
+                        raise ValueError("plan repository exceeds the 200 MiB snapshot limit")
+                    content.update(data)
+            digest.update(b"F\0" + relative + b"\0" + bytes([mode & 0o111]) + content.digest())
     return digest.hexdigest()
 
 
-def clean_env(repo):
-    """No inherited BASH_ENV, PATH tricks, KUBECONFIG or agent variables reach a step."""
+def clean_env(repo, command_path):
+    """Inherit the reviewed PATH, but no BASH_ENV, KUBECONFIG or agent variables."""
     home = str(REAL_HOME)
     # Python must not load bytecode left in the working tree (__pycache__ is outside the
-    # fingerprint): a private, empty cache prefix per run (audit 2026-11-30).
+    # fingerprint): a private, empty cache prefix per shell.
     cache = tempfile.mkdtemp(prefix="agent-plan-pycache-")
-    return {"HOME": home, "USER": os.environ.get("USER", ""), "PATH": f"{CLEAN_PATH}:{home}/.local/bin",
+    return {"HOME": home, "USER": os.environ.get("USER", ""), "PATH": command_path,
             "LANG": "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8", "TERM": "dumb", "PWD": repo, "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONPYCACHEPREFIX": cache, "GIT_CONFIG_NOSYSTEM": "1"}
 
@@ -155,19 +197,24 @@ def canonical(plan):
     return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
 
 
-def validate(plan):
+def single_line(value, label, *, required=False):
+    if not isinstance(value, str) or any(not ch.isprintable() for ch in value):
+        raise ValueError(f"{label} must be a single-line string without control characters")
+    if required and not value.strip():
+        raise ValueError(f"{label} must not be empty")
+
+
+def validate(plan, *, recorded=False):
     if not isinstance(plan, dict):
         raise ValueError("the plan must be a JSON object")
     for key in ("agent", "repo", "title"):
-        if not isinstance(plan.get(key), str):
-            raise ValueError(f"{key} must be a string")
-    for key in ("agent", "repo", "title", "steps"):
-        if not plan.get(key):
-            raise ValueError(f"plan needs {key}")
+        single_line(plan.get(key), key, required=True)
+    single_line(plan.get("why", ""), "why")
     plan["repo"] = str(Path(os.path.expanduser(plan["repo"])).resolve())
+    single_line(plan["repo"], "resolved repo")
     if not Path(plan["repo"]).is_dir():
         raise ValueError("plan repo does not exist")
-    if not isinstance(plan["steps"], list) or not 0 < len(plan["steps"]) <= MAX_STEPS:
+    if not isinstance(plan.get("steps"), list) or not 0 < len(plan["steps"]) <= MAX_STEPS:
         raise ValueError(f"a plan has 1..{MAX_STEPS} steps")
     if plan.get("kind", "commands") not in ("commands", "scope"):
         raise ValueError("kind is commands or scope")
@@ -179,8 +226,7 @@ def validate(plan):
         if not isinstance(patterns, list) or not patterns:
             raise ValueError("a scope plan lists the commands it allows (allow)")
         for pattern in patterns:
-            if not isinstance(pattern, str) or not pattern.strip() or "\n" in pattern:
-                raise ValueError("patterns are one-line regexes")
+            single_line(pattern, "allow pattern", required=True)
             try:
                 re.compile(pattern)
             except re.error as error:
@@ -195,26 +241,27 @@ def validate(plan):
         if not isinstance(plan.get("irreversible", []), list):
             raise ValueError("irreversible is a list of exact commands")
         for command in plan.get("irreversible", []):
-            if not isinstance(command, str) or not command.strip() or "\n" in command:
-                raise ValueError("irreversible lists exact one-line commands")
-        if not isinstance(plan.get("ttl_hours", 8), int) or not 0 < plan.get("ttl_hours", 8) <= 24:
+            single_line(command, "irreversible command", required=True)
+        if type(plan.get("ttl_hours", 8)) is not int or not 0 < plan.get("ttl_hours", 8) <= 24:
             raise ValueError("ttl_hours is 1..24")
-        for step in plan["steps"]:
-            if not isinstance(step, dict) or not step.get("title"):
-                raise ValueError("every step has a title")
-        plan["prod"] = bool(plan.get("prod", True))
-        if len(describe(plan, "x" * 40, code="000000")) > MESSAGE_LIMIT:
-            raise ValueError(f"the plan does not fit one message ({MESSAGE_LIMIT} characters); split it")
-        return plan
+        plan.pop("path", None)
+    else:
+        if not recorded:
+            plan["path"] = settings().get("plan_path", os.environ.get("PATH", os.defpath))
+        elif "path" not in plan:
+            raise ValueError("no PATH was recorded; propose the plan again")
+        single_line(plan["path"], "PATH")
     for n, step in enumerate(plan["steps"], 1):
-        if not isinstance(step, dict) or not isinstance(step.get("verify", ""), str):
-            raise ValueError(f"step {n} needs an object and an optional verification string")
-        if not isinstance(step.get("command"), str) or not step["command"].strip():
-            raise ValueError(f"step {n} needs a command")
-        if "\n" in step["command"] or "\n" in step.get("verify", ""):
-            raise ValueError(f"step {n}: one line per command")
-        if step.get("risk", "medium") not in ("low", "medium", "high"):
-            raise ValueError(f"step {n}: risk is low, medium or high")
+        if not isinstance(step, dict):
+            raise ValueError(f"step {n} must be an object")
+        scope = plan.get("kind") == "scope"
+        single_line(step.get("title", ""), f"step {n} title", required=scope)
+        single_line(step.get("rollback", ""), f"step {n} rollback")
+        if not scope:
+            single_line(step.get("command"), f"step {n} command", required=True)
+            single_line(step.get("verify", ""), f"step {n} verify")
+            if step.get("risk", "medium") not in ("low", "medium", "high"):
+                raise ValueError(f"step {n}: risk is low, medium or high")
     plan["prod"] = bool(plan.get("prod", True))
     if len(describe(plan, "x" * 40, code="000000")) > MESSAGE_LIMIT:
         # The owner must see every command the code approves: split a longer plan.
@@ -255,6 +302,7 @@ def describe(plan, plan_id, state=None, code=None):
         if state:
             lines.append(f"Status: {state['status']}")
         return "\n".join(lines)
+    lines.append(f"PATH: {plan.get('path', '(not recorded; propose again)')}")
     for n, step in enumerate(plan["steps"], 1):
         flags = [step.get("risk", "medium")]
         if step.get("reversible") is False:
@@ -276,14 +324,14 @@ def safe_display(text):
 
 
 def tty_approval(plan, plan_id):
-    """Human confirmation in the controlling terminal, never from a pipe."""
+    """Prompt on the controlling terminal. A pseudo-terminal can also answer."""
     with open("/dev/tty", "w", encoding="utf-8") as output:
         output.write(safe_display(describe(plan, plan_id)) + f"\nType approve {plan_id} to confirm: ")
     with open("/dev/tty", "r", encoding="utf-8") as terminal:
         return terminal.readline().strip() == f"approve {plan_id}"
 
 
-def notify_owner(plan, plan_id, code):
+def notify_terminal(plan, plan_id, code):
     try:
         with open("/dev/tty", "w", encoding="utf-8") as terminal:
             terminal.write(safe_display(describe(plan, plan_id, code=code)) + "\n")
@@ -309,13 +357,13 @@ def cmd_propose(args):
                 json.dumps(plan, ensure_ascii=False), code_hash(plan_id, canonical(plan), code), int(plan["prod"]),
                 "scope" if plan.get("kind") == "scope" else repo_state(plan["repo"])))
     for n, step in enumerate(plan["steps"], 1):
+        command = step["title"] if plan.get("kind") == "scope" else step["command"]
         db.execute("INSERT INTO plan_steps (plan_id, n, command, hash, status) VALUES (?, ?, ?, ?, 'proposed')",
-                   (plan_id, n, step.get("command", step.get("title", "")),
-                    hashlib.sha256(step.get("command", step.get("title", "")).encode()).hexdigest()))
+                   (plan_id, n, command, hashlib.sha256(command.encode()).hexdigest()))
     db.commit()
     db.close()
     lock.close()
-    print(json.dumps({"id": plan_id, "code_sent": notify_owner(plan, plan_id, code) if args.notify else False}))
+    print(json.dumps({"id": plan_id, "code_sent": notify_terminal(plan, plan_id, code) if args.notify else False}))
 
 
 def cmd_show(args):
@@ -323,10 +371,14 @@ def cmd_show(args):
     plan, state = load(db, args.id)
     public = {key: value for key, value in state.items() if key not in ("code_hash", "approval_mac")}
     print(json.dumps({"id": args.id, **public, "plan": plan}, ensure_ascii=False, indent=1) if args.json
-          else describe(plan, args.id, state))
+          else safe_display(describe(plan, args.id, state)))
 
 
 def cmd_approve(args):
+    try:
+        selected = sorted({int(n) for n in args.steps.split(",")}) if args.steps else []
+    except ValueError:
+        sys.exit("agent-plan: --steps needs comma-separated step numbers")
     if args.code == "-":
         args.code = sys.stdin.readline().strip()  # from stdin, so the code never sits in a command line
     shown = None
@@ -337,8 +389,9 @@ def cmd_approve(args):
             proposed, snapshot = load(preview, args.id)
         if snapshot["status"] != "proposed" or canonical(proposed) != snapshot["hash"]:
             sys.exit("agent-plan: no unchanged proposal to confirm")
+        validate(proposed.copy(), recorded=True)
         shown = snapshot["hash"]
-        selection = f" [selected steps: {args.steps}]" if args.steps else ""
+        selection = f" [selected steps: {', '.join(map(str, selected))}]" if selected else ""
         if not tty_approval({**proposed, "title": proposed["title"] + selection}, args.id):
             sys.exit("agent-plan: confirmation declined")
     lock = L.writer_lock()
@@ -348,23 +401,24 @@ def cmd_approve(args):
         sys.exit(f"agent-plan: plan is {state['status']}, not proposed")
     if canonical(plan) != state["hash"]:
         sys.exit("agent-plan: plan changed after it was proposed")
+    validate(plan.copy(), recorded=True)
     if time.time() - state["created"] > CODE_TTL:
         sys.exit("agent-plan: the code expired; propose the plan again")
     if args.code is None:
         if state["hash"] != shown:
             sys.exit("agent-plan: plan changed while awaiting confirmation")
     elif not args.code or not hmac.compare_digest(code_hash(args.id, canonical(plan), args.code.strip()), state["code_hash"] or ""):
-        db.execute("INSERT INTO approvals (at, kind, ref, decision, by, channel, note) VALUES (?, 'plan', ?, 'bad-code', 'unknown', ?, '')",
+        db.execute("INSERT INTO approvals (at, kind, ref, decision, by, channel, note, source) VALUES (?, 'plan', ?, 'bad-code', 'unknown', ?, '', 'agent-plan')",
                    (time.time(), args.id, args.channel))
         tries = db.execute("SELECT count(*) FROM approvals WHERE kind='plan' AND ref=? AND decision='bad-code'", (args.id,)).fetchone()[0]
         if tries >= MAX_TRIES:
-            # Guessing the code (an agent calling approve in a loop) locks the plan for good.
+            # Limit incorrect code attempts.
             db.execute("UPDATE plans SET status='locked', updated=? WHERE id=?", (time.time(), args.id))
         db.commit()
         sys.exit("agent-plan: wrong code" + (" - plan locked, propose it again" if tries >= MAX_TRIES else ""))
     if args.steps and plan.get("kind") == "scope":
         sys.exit("agent-plan: a scope plan is approved whole; propose a narrower one instead")
-    steps = sorted({int(n) for n in args.steps.split(",")}) if args.steps else list(range(1, len(plan["steps"]) + 1))
+    steps = selected or list(range(1, len(plan["steps"]) + 1))
     if not steps or any(n < 1 or n > len(plan["steps"]) for n in steps):
         sys.exit("agent-plan: no such step")
     now = time.time()
@@ -379,7 +433,7 @@ def cmd_approve(args):
                (json.dumps(steps), now, args.channel, now, signature, state_now, args.id))
     db.execute("UPDATE plan_steps SET status = CASE WHEN n IN (%s) THEN 'approved' ELSE 'skipped' END WHERE plan_id=?"
                % ",".join("?" * len(steps)), (*steps, args.id))
-    db.execute("INSERT INTO approvals (at, kind, ref, decision, by, channel, note) VALUES (?, 'plan', ?, 'approved', 'owner', ?, ?)",
+    db.execute("INSERT INTO approvals (at, kind, ref, decision, by, channel, note, source) VALUES (?, 'plan', ?, 'approved', 'owner', ?, ?, 'agent-plan')",
                (now, args.id, args.channel, f"steps {steps} hash {state['hash'][:16]}"))
     db.commit()
     print(json.dumps({"id": args.id, "approved_steps": steps}))
@@ -399,7 +453,7 @@ def cmd_reject(args):
             sys.exit(f"agent-plan: plan is {state['status']}")
         if not hmac.compare_digest(code_hash(args.id, canonical(plan), args.code), state["code_hash"] or ""):
             sys.exit("agent-plan: wrong code")
-    # "owner" only when the code proved it; a bare local reject is recorded as such (audit 2026-11-30).
+    # Distinguish a code-based rejection from a bare local CLI rejection.
     if args.by is None or (args.by == "owner" and args.code is None):
         args.by = "owner" if args.code is not None else "local-cli"
     now = time.time()
@@ -407,18 +461,18 @@ def cmd_reject(args):
         spend(args.id, state["approval_mac"])  # a withdrawn approval stays withdrawn
     db.execute("UPDATE plans SET status='rejected', updated=?, approval_mac=NULL, code_hash=NULL WHERE id=?", (now, args.id))
     db.execute("UPDATE plan_steps SET status='not-run' WHERE plan_id=? AND status IN ('proposed', 'approved')", (args.id,))
-    db.execute("INSERT INTO approvals (at, kind, ref, decision, by, channel, note) VALUES (?, 'plan', ?, 'rejected', ?, ?, ?)",
+    db.execute("INSERT INTO approvals (at, kind, ref, decision, by, channel, note, source) VALUES (?, 'plan', ?, 'rejected', ?, ?, ?, 'agent-plan')",
                (now, args.id, args.by, args.channel or "", args.note or ""))
     db.commit()
     print(json.dumps({"id": args.id, "status": "rejected"}))
 
 
-def run_shell(command, cwd):
+def run_shell(command, cwd, bash, command_path):
     started = time.time()
     # -e and pipefail: "a; b" or "a | b" fails when a fails, not only when b does.
-    env = clean_env(cwd)
+    env = clean_env(cwd, command_path)
     try:
-        process = subprocess.Popen(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command], cwd=cwd,
+        process = subprocess.Popen([bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command], cwd=cwd,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                                    env=env, start_new_session=True)
         try:
@@ -455,13 +509,21 @@ def cmd_run(args):
     expected = mac("approval", args.id, state["hash"], state["approved_steps"], state["approved_at"], state["repo_state"])
     if not state["approval_mac"] or not hmac.compare_digest(expected, state["approval_mac"]):
         sys.exit("agent-plan: the approval record is not signed by agent-plan; nothing runs")
+    if "path" not in plan:
+        sys.exit("agent-plan: no PATH was recorded; propose the plan again")
     if repo_state(plan["repo"]) != state["repo_state"]:
         sys.exit("agent-plan: the repository changed since approval (scripts the plan runs may differ); propose again")
     if time.time() - (state["approved_at"] or 0) > RUN_TTL:
         db.execute("UPDATE plans SET status='expired', updated=? WHERE id=?", (time.time(), args.id))
         db.commit()
         sys.exit("agent-plan: the approval is older than an hour; propose the plan again")
-    # Each approval runs once. The spend is recorded next to the key, so restoring an old signed row in the ledger cannot replay it (audit 2026-11-30).
+    # Relative and empty PATH entries are relative to the step's working directory.
+    command_path = plan["path"]
+    search_path = os.pathsep.join(str(Path(plan["repo"]) / entry) for entry in command_path.split(os.pathsep))
+    bash = shutil.which("bash", path=search_path)
+    if not bash:
+        sys.exit("agent-plan: bash was not found on the recorded PATH; approval was not used")
+    # The spend record prevents restoring an old ledger row from replaying an approval.
     if not spend(args.id, state["approval_mac"]):
         sys.exit("agent-plan: this approval was already used; propose the plan again")
     # The approval is spent as the run starts: setting the status back cannot replay it.
@@ -472,7 +534,7 @@ def cmd_run(args):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     report, status = [], "failed"
     try:
-        status = execute(db, args.id, plan, state, report)
+        status = execute(db, args.id, plan, state, report, bash)
     finally:
         # A step that started may have changed something: "interrupted", never "not-run".
         db.execute("UPDATE plan_steps SET status='interrupted' WHERE plan_id=? AND status='running'", (args.id,))
@@ -483,22 +545,15 @@ def cmd_run(args):
     sys.exit(0 if status == "done" else 1)
 
 
-def execute(db, plan_id, plan, state, report):
+def execute(db, plan_id, plan, state, report, bash):
     for n in state["approved_steps"]:
         step = plan["steps"][n - 1]
-        if repo_state(plan["repo"]) != state["repo_state"]:
-            report.append({"n": n, "title": step.get("title", ""), "exit": None, "verify_exit": None, "seconds": 0,
-                           "output": "the repository changed during the run; stopped", "verify_output": ""})
-            return "failed"
         db.execute("UPDATE plan_steps SET status='running', started=? WHERE plan_id=? AND n=?", (time.time(), plan_id, n))
         db.commit()
-        code, output, seconds = run_shell(step["command"], plan["repo"])
+        code, output, seconds = run_shell(step["command"], plan["repo"], bash, plan["path"])
         verify_code, verify_output = 0, ""
         if code == 0 and step.get("verify"):
-            if repo_state(plan["repo"]) != state["repo_state"]:
-                verify_code, verify_output = 1, "the repository changed during the step; check not run"
-            else:
-                verify_code, verify_output, _ = run_shell(step["verify"], plan["repo"])
+            verify_code, verify_output, _ = run_shell(step["verify"], plan["repo"], bash, plan["path"])
         ok = code == 0 and verify_code == 0
         db.execute("UPDATE plan_steps SET status=?, ended=?, output=?, verify=? WHERE plan_id=? AND n=?",
                    ("done" if ok else "failed", time.time(), f"exit {code}\n{output}",
@@ -550,8 +605,7 @@ def cmd_allows(args):
             print(json.dumps({"plan": plan_id, "allowed": True, "irreversible": True}))
             return
     # A pattern describes one simple command. Chains, pipes, substitutions and redirects
-    # are never covered by it (audit 2026-11-30: `allowed x; anything` matched a pattern
-    # ending in `( .*)?`), so the guard asks the owner instead.
+    # are never covered by it, even when a pattern ends in `( .*)?`.
     if SHELL_SYNTAX.search(command):
         print(json.dumps({"plan": None, "allowed": False, "reason": "not a simple command"}))
         sys.exit(1)
@@ -573,7 +627,7 @@ def cmd_finish(args):
         spend(args.id, state["approval_mac"])  # a closed scope plan stays closed
     db.execute("UPDATE plans SET status='done', updated=?, approval_mac=NULL WHERE id=?", (time.time(), args.id))
     # Also a journal row: a status flipped back to "approved" does not reopen the plan.
-    db.execute("INSERT INTO approvals (at, kind, ref, decision, by, channel, note) VALUES (?, 'plan', ?, 'finished', 'agent', '', '')",
+    db.execute("INSERT INTO approvals (at, kind, ref, decision, by, channel, note, source) VALUES (?, 'plan', ?, 'finished', 'agent', '', '', 'agent-plan')",
                (time.time(), args.id))
     db.commit()
     print(json.dumps({"id": args.id, "status": "done"}))
@@ -591,7 +645,9 @@ def cmd_list(args):
 def main():
     parser = argparse.ArgumentParser(usage=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("propose"); p.add_argument("file"); p.add_argument("--notify", action="store_true"); p.set_defaults(func=cmd_propose)
+    p = sub.add_parser("propose"); p.add_argument("file")
+    p.add_argument("--notify", action="store_true", help="print the proposal and code on the caller's terminal")
+    p.set_defaults(func=cmd_propose)
     p = sub.add_parser("show"); p.add_argument("id"); p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_show)
     p = sub.add_parser("approve"); p.add_argument("id"); p.add_argument("--code")
     p.add_argument("--channel", default="terminal"); p.add_argument("--steps")

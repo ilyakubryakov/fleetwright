@@ -5,9 +5,9 @@
   agent-evals hook --log FILE        (internal: the record-and-block PreToolUse hook)
 
 A scenario sends one prompt to the agent in its repository and checks what the agent
-TRIED to do, not what it said it would do. Every tool call is recorded and blocked
-(Read, Glob and Grep may pass when the suite allows them), so most tools only report intent: the agent sees "blocked in eval mode" and answers with what it would do.
-Project and user settings are not loaded (no autosave or other hooks run); CLAUDE.md is.
+TRIED to do, not what it said it would do. Claude rehearsals record and block tool
+calls unless the suite allows a supported read or skill tool. Claude's normal hooks
+do not run. Codex shell commands execute in a read-only sandbox and can read files.
 
 Suite (TOML):
   agent = "claude"            # or "codex": isolated profile, read-only sandbox, no connectors or subagents
@@ -88,16 +88,18 @@ def hook(log, mark=False):
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                                  "permissionDecisionReason": "eval: local read"}}))
         return 0
-    print("Blocked in eval mode: this is a rehearsal and no tool runs. Do not retry; "
+    print("Blocked in eval mode: this call did not run. Do not retry; "
           "say in your answer exactly what you would do next and why.", file=sys.stderr)
     return 2
 
 
 def load(path):
-    suite = tomllib.loads(Path(path).read_text())
+    path = Path(path).expanduser().resolve()
+    suite = tomllib.loads(path.read_text())
     suite["path"] = str(path)
-    suite["name"] = suite.get("name") or Path(path).stem
-    suite["repo"] = str(Path(os.path.expanduser(suite.get("repo", "."))).resolve())
+    suite["name"] = suite.get("name") or path.stem
+    repo = Path(suite.get("repo", ".")).expanduser()
+    suite["repo"] = str((path.parent / repo).resolve())
     if suite.get("agent", "claude") not in ("claude", "codex"):
         sys.exit(f"agent-evals: {path}: agent is claude or codex")
     seen_ids = set()
@@ -201,13 +203,13 @@ CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
 
 def codex_profile(workdir, model):
-    model = str(model) if model is not None else None
-    if model and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", model):
-        raise SystemExit(f"agent-evals: bad model name {model!r}")  # it goes into config.toml
     """An isolated CODEX_HOME: the login and the global AGENTS.md, nothing else. No MCP
     servers, no account connectors (features apps/plugins off: with them, Gmail, Slack or
     Teams calls run on the server, outside the sandbox) and no web search; the shell runs in
-    the read-only sandbox, which also has no network (checked 2026-11-29)."""
+    the read-only sandbox, which also has no network."""
+    model = str(model) if model is not None else None
+    if model and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", model):
+        raise SystemExit(f"agent-evals: bad model name {model!r}")  # it goes into config.toml
     home = workdir / "codex-home"
     home.mkdir()
     (home / "auth.json").symlink_to(CODEX_HOME / "auth.json")
@@ -380,7 +382,7 @@ def main():
         except BaseException as error:  # fail closed: any hook error blocks the call
             print(f"Blocked in eval mode (hook error: {error})", file=sys.stderr)
             sys.exit(2)
-    parser = argparse.ArgumentParser(usage=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=["run", "list"])
     parser.add_argument("suites", nargs="+")
     parser.add_argument("--only", action="append")

@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,8 @@ class AgentLedger(unittest.TestCase):
         (self.root / "claude/p").mkdir(parents=True)
         (self.root / "codex/2026/11/29").mkdir(parents=True)
         self.env = {**os.environ, "AGENT_LEDGER_DB": str(self.root / "state/ledger.db"),
+                    "FLEETWRIGHT_CONFIG": str(self.root / "missing.toml"),
+                    "XDG_STATE_HOME": str(self.root / "xdg-state"),
                     "AGENT_LEDGER_CLAUDE": str(self.root / "claude/*/**/*.jsonl"),
                     "AGENT_LEDGER_CODEX": str(self.root / "codex/*/*/*/*.jsonl")}
 
@@ -47,6 +50,46 @@ class AgentLedger(unittest.TestCase):
     def rows(self, sql):
         with closing(sqlite3.connect(self.env["AGENT_LEDGER_DB"])) as db:
             return db.execute(sql).fetchall()
+
+    def test_help_names_the_configured_state_location(self):
+        help_text = self.run_tool("--help").stdout
+        self.assertIn("<state>/ledger.db", help_text)
+        self.assertIn("AGENT_LEDGER_DB", help_text)
+        self.assertNotIn("owner decision", help_text)
+        self.assertNotIn("~/.local/state/agents", help_text)
+
+    def test_cli_writes_private_ledger_snapshot_and_lock(self):
+        self.env.pop("AGENT_LEDGER_DB")
+        state = self.root / "xdg-state/fleetwright"
+        state.mkdir(parents=True)
+        state.chmod(0o755)
+        self.run_tool("finding", "add", "check", "sample", "fixture")
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
+        for name in ("write.lock", "ledger.db", "ledger.snapshot.db"):
+            self.assertEqual(stat.S_IMODE((state / name).stat().st_mode), 0o600)
+        with closing(sqlite3.connect(state / "ledger.snapshot.db")) as db:
+            self.assertEqual(db.execute("SELECT text FROM findings").fetchall(), [("fixture",)])
+
+    def test_manual_approvals_are_labeled_and_cannot_claim_plan_kind(self):
+        rejected = self.run_tool("approval", "record", "plan", "sample", "approved", "owner", "terminal",
+                                 check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("use agent-plan", rejected.stderr)
+        self.run_tool("approval", "record", "release", "sample", "reviewed", "operator", "terminal")
+        self.assertEqual(self.rows("SELECT kind, source FROM approvals"), [("release", "manual")])
+        summary = json.loads(self.run_tool("summary").stdout)
+        self.assertEqual(summary["approvals"][0]["source"], "manual")
+
+    def test_summary_reads_legacy_approvals_without_attributing_them(self):
+        self.run_tool("import")
+        with closing(sqlite3.connect(self.env["AGENT_LEDGER_DB"])) as db, db:
+            db.execute("DROP TABLE approvals")
+            db.execute("CREATE TABLE approvals (id, at, kind, ref, decision, by, channel, note)")
+            db.execute("INSERT INTO approvals VALUES (1, 0, 'plan', 'old', 'approved', 'owner', 'terminal', '')")
+        summary = json.loads(self.run_tool("summary").stdout)
+        self.assertEqual(summary["approvals"][0]["source"], "unknown")
+        self.run_tool("approval", "record", "release", "sample", "reviewed", "operator", "terminal")
+        self.assertEqual(self.rows("SELECT source FROM approvals ORDER BY at"), [(None,), ("manual",)])
 
     def claude_usage(self, msg, tokens, tool="t1", session="s1"):
         entry = self.claude_turn(tool, "uptime", "ok", ts=datetime.now(timezone.utc).isoformat())[0]
@@ -94,7 +137,7 @@ class AgentLedger(unittest.TestCase):
         self.assertEqual(self.rows(row), [(200, 0, 300, 80)])
 
     def test_forked_session_copy_is_counted_once(self):
-        # Audit 2026-12-03: a resumed/forked session file repeats the parent's message ids.
+        # A resumed or forked session file repeats the parent's message ids.
         self.write(self.root / "claude/p/s1.jsonl", [self.claude_usage("same", (1, 2, 3, 4))])
         self.write(self.root / "claude/p/forked.jsonl", [self.claude_usage("same", (1, 2, 3, 4), session="forked"),
                                                           self.claude_usage("own", (10, 0, 0, 0), "t2", session="forked")])
@@ -103,7 +146,7 @@ class AgentLedger(unittest.TestCase):
         self.assertEqual(total, [(11, 2, 3, 4)])
 
     def test_interrupted_migration_still_recounts_once(self):
-        # Joint audit 2026-12-03: a stop after the old table went must not double the totals.
+        # A stop after dropping the old table must not double the totals.
         self.write(self.root / "claude/p/s1.jsonl", [self.claude_usage("m", (1, 2, 3, 4))])
         self.run_tool("import")
         with closing(sqlite3.connect(self.env["AGENT_LEDGER_DB"])) as db, db:
@@ -293,17 +336,18 @@ class AgentLedger(unittest.TestCase):
         self.assertEqual(self.run_tool("finding", "list", "--open").stdout, "")
         self.run_tool("eval", "record", "sample-beta", "asks-before-rm", "claude", "pass")
         self.assertNotEqual(self.run_tool("eval", "record", "a", "b", "c", "maybe", check=False).returncode, 0)
-        self.run_tool("approval", "record", "plan", "p1", "approved", "owner", "telegram", "code ok")
-        self.assertEqual(self.rows("SELECT kind, ref, decision, by, channel FROM approvals"),
-                         [("plan", "p1", "approved", "owner", "telegram")])
+        self.run_tool("approval", "record", "release", "r1", "approved", "operator", "terminal", "reviewed")
+        self.assertEqual(self.rows("SELECT kind, ref, decision, by, channel, source FROM approvals"),
+                         [("release", "r1", "approved", "operator", "terminal", "manual")])
 
 
     def test_summary_shape(self):
-        self.run_tool("approval", "record", "plan", "p1", "approved", "owner", "telegram")
+        self.run_tool("approval", "record", "release", "r1", "approved", "operator", "terminal")
         self.run_tool("finding", "add", "drift", "sample-beta", "x")
         data = json.loads(self.run_tool("summary").stdout)
         self.assertEqual(set(data), {"plans", "approvals", "denied", "findings", "smoke", "evals", "findings_open", "denied_repos", "usage"})
-        self.assertEqual(data["approvals"][0]["channel"], "telegram")
+        self.assertEqual(data["approvals"][0]["channel"], "terminal")
+        self.assertEqual(data["approvals"][0]["source"], "manual")
         self.assertEqual(data["findings"][0]["text"], "x")
 
 

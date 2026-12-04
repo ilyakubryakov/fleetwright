@@ -9,9 +9,24 @@ from pathlib import Path
 TOOL = Path(__file__).resolve().parents[1] / "bin/agent-docs-check"
 
 
-def run(*args):
+def run(*args, config=None):
+    root = Path(args[-1])
+    target = root / 'style.toml'
+    if config is not None:
+        target.write_text(config)
     return subprocess.run([sys.executable, str(TOOL), *map(str, args)], capture_output=True, text=True,
-                          stdin=subprocess.DEVNULL, timeout=15)
+                          stdin=subprocess.DEVNULL, timeout=15,
+                          env={**os.environ, 'FLEETWRIGHT_CONFIG': str(target),
+                               'XDG_STATE_HOME': str(root / 'state')})
+
+
+STYLE = r'''
+[hygiene]
+forbidden_chars = ["\u0451", "\u2014"]
+[hygiene.replacements]
+"\u0451" = "\u0435"
+"\u2014" = "-"
+'''
 
 
 class AgentDocsCheck(unittest.TestCase):
@@ -23,7 +38,7 @@ class AgentDocsCheck(unittest.TestCase):
             gemini = repo / 'dotfiles/.gemini/GEMINI.md'
             gemini.parent.mkdir(parents=True)
             gemini.write_text('## Antigravity only\nNeeds replacement \u2014 here.\n')
-            result = run('--json', repo)
+            result = run('--json', repo, config=STYLE)
         self.assertEqual(result.returncode, 1)
         self.assertEqual([f['check'] for f in json.loads(result.stdout)], ['style'])
         self.assertIn('GEMINI.md', result.stdout)
@@ -36,7 +51,7 @@ class AgentDocsCheck(unittest.TestCase):
                 repo.mkdir(parents=True)
                 (repo / 'CLAUDE.md').write_text('# App\nLong dash \u2014 here.\n')
             env = {**os.environ, 'HOME': home, 'FLEETWRIGHT_CONFIG': str(Path(home) / 'config.toml')}
-            (Path(home) / 'config.toml').write_text('employer_groups = ["company-one", "company-two"]\n')
+            (Path(home) / 'config.toml').write_text('employer_groups = ["company-one", "company-two"]\n' + STYLE)
 
             result = subprocess.run([sys.executable, str(TOOL), '--json'], env=env, capture_output=True,
                                     text=True, stdin=subprocess.DEVNULL, timeout=15)
@@ -105,17 +120,33 @@ class AgentDocsCheck(unittest.TestCase):
     def test_style_found_and_fixed(self):
         root = self.repo("# T\n\u0435\u0451 \u2014 x\n", "# T\n\u0435\u0451 \u2014 x\n",
                          {".claude/agents/a.md": "\u2014"})
-        result = run(root)
+        default = run(root)
+        self.assertEqual(default.returncode, 0)
+        self.assertNotIn("style", default.stdout)
+        result = run(root, config=STYLE)
         self.assertEqual(result.returncode, 1)
         self.assertIn("style", result.stdout)
         self.assertEqual(run("--fix-style", root).returncode, 0)
         self.assertEqual((root / "CLAUDE.md").read_text(), "# T\n\u0435\u0435 - x\n")
         self.assertEqual((root / ".claude/agents/a.md").read_text(), "-")
 
-    def test_fix_keeps_line_start_dash_as_prose_and_crlf(self):
-        root = self.repo("# T\r\nbroken down by cause\r\n  \u2014 a, b\r\n", "# T\r\n")
-        run("--fix-style", root)
-        self.assertEqual((root / "CLAUDE.md").read_bytes(), b"# T\r\nbroken down by cause -\r\n  a, b\r\n")
+    def test_fix_preserves_fenced_bytes_and_crlf(self):
+        prose = "# T\r\nReplace \u2014 here.\r\n"
+        fenced = ("````lang\r\n```\r\n\u2014\r\n````\r\n"
+                  "> ~~~lang\r\n> \u2014\r\n> ~~~\r\n"
+                  "1. ```lang\r\n   \u2014\r\n   ```\r\n")
+        tail = "Replace \u2014 here, too.\r\n"
+        root = self.repo(prose + fenced + tail, "# T\r\n")
+        result = run("--fix-style", root, config=STYLE)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((root / "CLAUDE.md").read_bytes(),
+                         (prose.replace("\u2014", "-") + fenced + tail.replace("\u2014", "-")).encode())
+
+    def test_unmapped_configured_character_remains_a_finding(self):
+        root = self.repo("# T\nOne\u00a0two.\n", "# T\n")
+        result = run("--fix-style", root, config='[hygiene]\nforbidden_chars = ["\\u00A0"]\n')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("\u00a0", (root / "CLAUDE.md").read_text())
 
     def test_heading_in_code_block_ignored_and_missing_dir(self):
         root = self.repo("# x\n## A\n```\n## not a heading\n```\n", "# x\n## A\n")
@@ -126,8 +157,8 @@ class AgentDocsCheck(unittest.TestCase):
         root = self.repo("# x\n## A ##\n````\n```\n## inside\n```\n````\n##tag\n", "# x\n## A\n")
         self.assertEqual(run(root).returncode, 0)
         root = self.repo("# T\n```\n\u2014 after fence\n", "# T\n")
-        run("--fix-style", root)
-        self.assertEqual((root / "CLAUDE.md").read_text(), "# T\n```\n- after fence\n")
+        run("--fix-style", root, config=STYLE)
+        self.assertEqual((root / "CLAUDE.md").read_text(), "# T\n```\n\u2014 after fence\n")
 
     def test_missing_section_is_a_finding(self):
         root = self.repo("# x\n## A\n## B\n", "# x\n## A\n")

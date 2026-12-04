@@ -97,6 +97,17 @@ class AgentDrift(unittest.TestCase):
         self.assertEqual(self.run_tool("--gate").returncode, 1)  # nothing new the second time
         self.assertIn("bin/gone", self.run_tool("--report").stdout)
 
+    def test_style_findings_use_the_opt_in_policy(self):
+        repo = self.root / "repo"
+        with (repo / "CLAUDE.md").open("a") as out:
+            out.write("One\u00a0two.\n")
+        self.assertNotIn("configured forbidden character", self.run_tool("--gate").stdout)
+        Path(self.env["FLEETWRIGHT_CONFIG"]).write_text('[hygiene]\nforbidden_chars = ["\\u00A0"]\n')
+        result = self.run_tool("--gate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CLAUDE.md contains a configured forbidden character", result.stdout)
+        self.assertNotIn("U+0451", result.stdout)
+
     @unittest.skipIf(os.geteuid() == 0, "root can traverse a directory without search permission")
     def test_inaccessible_project_is_not_an_empty_scan(self):
         home = self.root / "home"

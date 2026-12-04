@@ -19,6 +19,5 @@ SEARCH_ASSIGNMENT = re.compile(
 SEARCH_CLI_SECRET = re.compile(
     r'(?i)--(token|password|passwd|secret|api-key)[ =]["\']?(?!\$|<|\{)[^\s"\']{6,}|'
     r'\b[a-z0-9]{6}\.[a-z0-9]{16}\b')
-# Linear: up to the first '|' without backtracking (two greedy .* around '|' went cubic
-# on a long line of pipes, 2026-11-30 review). Same lines match as before.
+# Match up to the first pipe to avoid backtracking across long rows.
 SEARCH_TABLE_ROW = re.compile(r'(?im)^[^\n|]*\|.*?\b' + _SEARCH_WORD + r'.*$')

@@ -35,3 +35,7 @@ The installer schedules hourly imports. `import --usage-backfill` recomputes
 usage for already imported runs without moving call offsets. Use a private
 state directory. The ledger contains paths, selected tool inputs and
 outputs, and evaluation details. It is not a sanitized export.
+
+`agent-ledger approval record` writes manual entries and refuses entries of
+kind `plan`. Use `agent-plan` for plan records. The summary shows each entry's
+`source` as `manual`, `agent-plan`, or `unknown` for older entries.

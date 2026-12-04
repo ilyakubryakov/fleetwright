@@ -77,7 +77,7 @@ def findings():
             repo = next((label(r) for r in repos if item["file"].startswith(f"{r}/")), "global")
             path = item["file"].rsplit(":", 1)[0] if item["file"].rsplit(":", 1)[-1].isdigit() else item["file"]
             # One finding per file for style, whatever the line numbers or counts.
-            text = (f"style: {path} has U+0451 or a long dash" if item["check"] == "style"
+            text = (f"style: {path} contains a configured forbidden character" if item["check"] == "style"
                     else f"pair: {path}: {item['text']}")
             if (("docs", repo, text)) not in found:
                 found.append(("docs", repo, text))

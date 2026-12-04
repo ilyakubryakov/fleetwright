@@ -10,11 +10,10 @@ from pathlib import Path
 HOME = Path.home()
 
 from .agents import agent_folders, path_is
-from .config import projects_root
+from .config import projects_root, settings
 
 
 GLOBAL_DOCS = (".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md")
-STYLE = {"\u0451": "\u0435", "\u0401": "\u0415", "\u2014": "-"}
 # How the two files legitimately differ: each agent names its own file, tools and folders.
 AGENT_WORDS = [
     (r"\bCLAUDE\.md\b", "AGENT.md"), (r"\bAGENTS\.md\b", "AGENT.md"),
@@ -33,16 +32,48 @@ def instruction_files(repo):
     return found
 
 
-def style_findings(path, fix):
+def style_policy():
+    hygiene = settings().get("hygiene", {})
+    if not isinstance(hygiene, dict):
+        raise ValueError("hygiene must be a table")
+    chars = hygiene.get("forbidden_chars", [])
+    if not isinstance(chars, list) or any(not isinstance(c, str) or len(c) != 1 or c in "\r\n" for c in chars):
+        raise ValueError("hygiene.forbidden_chars must be a list of single characters")
+    replacements = hygiene.get("replacements", {})
+    if not isinstance(replacements, dict) or any(
+        key not in chars or not isinstance(value, str) or any(c in value for c in (*chars, "\n", "\r"))
+        for key, value in replacements.items()
+    ):
+        raise ValueError("hygiene.replacements maps forbidden characters to allowed text on one line")
+    return set(chars), replacements
+
+
+def style_findings(path, fix, chars, replacements):
+    if not chars:
+        return []
     with path.open(encoding="utf-8", newline="") as handle:
-        text = handle.read()
-    hits = [(n, line) for n, line in enumerate(text.splitlines(), 1) if any(c in line for c in STYLE)]
-    if hits and fix:
-        fixed = move_line_start_dashes(text)
+        lines = handle.readlines()
+    hits, fixed, fence = [], 0, None
+    for i, line in enumerate(lines):
+        was = fence
+        # Also recognize fences nested in blockquotes and list items.
+        marker = line.lstrip(" \t")
+        while prefix := re.match(r"(?:>[ \t]*|(?:[-+*]|\d+[.)])[ \t]+)", marker):
+            marker = marker[prefix.end():].lstrip(" \t")
+        fence = fence_state(marker, fence)
+        if was is not None or fence is not None:
+            continue
+        if fix and any(c in replacements for c in line):
+            line = lines[i] = "".join(replacements.get(c, c) for c in line)
+            fixed += 1
+        if any(c in chars for c in line):
+            hits.append((i + 1, line))
+    findings = []
+    if fixed:
         with path.open("w", encoding="utf-8", newline="") as handle:
-            handle.write("".join(STYLE.get(c, c) for c in fixed))
-        return [{"check": "style", "file": str(path), "fixed": len(hits)}]
-    return [{"check": "style", "file": f"{path}:{n}", "text": line.strip()[:100]} for n, line in hits[:5]] + (
+            handle.writelines(lines)
+        findings.append({"check": "style", "file": str(path), "fixed": fixed})
+    return findings + [{"check": "style", "file": f"{path}:{n}", "text": line.strip()[:100]} for n, line in hits[:5]] + (
         [{"check": "style", "file": str(path), "text": f"... {len(hits) - 5} more lines"}] if len(hits) > 5 else [])
 
 
@@ -60,30 +91,7 @@ def fence_state(line, fence):
     return fence
 
 
-def move_line_start_dashes(text):
-    """A long dash opening a line would become "- " list syntax: move it to the end
-    of the previous prose line; after a blank line or a code fence just drop it."""
-    lines = text.splitlines(keepends=True)
-    fence = None
-    for i, line in enumerate(lines):
-        fence = fence_state(line, fence)
-        stripped = line.lstrip(" \t")
-        if not stripped.startswith("\u2014") or i == 0:
-            continue
-        if fence is not None:
-            lines[i] = line.replace("\u2014", "-", 1)
-            continue
-        indent = line[: len(line) - len(stripped)]
-        lines[i] = indent + stripped[1:].lstrip(" ")
-        previous = lines[i - 1]
-        body = previous.rstrip("\r\n")
-        if body.strip() and not body.lstrip().startswith(("```", "~~~", "#")):
-            lines[i - 1] = body + " -" + previous[len(body):]
-    return "".join(lines)
-
-
 def normalize(text):
-    text = "".join(STYLE.get(c, c) for c in text)
     for pattern, replacement in AGENT_WORDS:
         text = re.sub(pattern, replacement, text)
     return [line.rstrip() for line in text.splitlines() if line.strip()]
@@ -127,6 +135,7 @@ def main():
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
+        chars, replacements = style_policy()
         if args.fix_style and not args.repos:
             sys.exit("agent-docs-check: --fix-style rewrites files; name the repos explicitly")
         repos = args.repos or agent_folders(projects_root())
@@ -136,12 +145,12 @@ def main():
         findings = []
         for repo in repos:
             for path in instruction_files(repo):
-                findings += style_findings(path, args.fix_style)
+                findings += style_findings(path, args.fix_style, chars, replacements)
             findings += pair_findings(repo / "CLAUDE.md", repo / "AGENTS.md")
         if not args.repos:
             for path in (HOME / name for name in GLOBAL_DOCS):
                 if path_is(path, stat.S_ISREG):
-                    findings += style_findings(path, args.fix_style)
+                    findings += style_findings(path, args.fix_style, chars, replacements)
     except OSError as error:
         print(f"agent-docs-check: cannot scan instructions: {error}", file=sys.stderr)
         sys.exit(2)

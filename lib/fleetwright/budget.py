@@ -163,16 +163,7 @@ def main():
         listings.append(f"{row['node']} {detail}")
     line = ('Agent budget: ' + ', '.join(parts or ['usage unavailable']) + '. Local LLM: '
             + (' | '.join(listings) or 'no endpoints configured') + '.')
-    if order:
-        line += f" Prefer {order[0]} for delegated work; Claude/Codex/Antigravity should stay roughly even."
-    if args.short:
-        print(line)
-        return
     print(line)
-    print('Rule: hand routine text work (drafts, summaries, translations, log triage, simple code,')
-    print('consistency checks) to a local LLM first; split reviews and implementation across agents by budget.')
-    print('Tiers: the strong model leads and reviews; simple subtasks go to Sonnet/Haiku (Claude light-worker,')
-    print('standard-worker), a configured light Codex profile, or an available light Gemini model.')
 
 
 if __name__ == '__main__':
