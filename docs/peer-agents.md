@@ -30,9 +30,9 @@ agent-review --staged 'Explain the change and its constraints'
 agent-review --reviewer claude --cycle 2 --worktree 'Describe the fixes and what to recheck'
 ```
 
-Use the agent that did not author the change. Codex uses its read-only sandbox.
-The Claude adapter sends the diff and instruction files to a tools-disabled
-reviewer. Choose only material the provider may see. Exit codes are 0 for no
-findings, 1 for findings, and 2 for runner trouble. Fix confirmed findings and
-run tests before each new review. Stop after three cycles and report anything
-still open.
+Use an agent that did not author the change (`--reviewer codex`, `claude`, or `agy`). Codex uses its
+read-only sandbox. The Claude adapter sends the diff and instruction files to a tools-disabled
+reviewer; the Antigravity (`agy`) adapter sends the same snapshot into an empty workspace with an
+isolated `HOME`, sandbox enabled, and a deny-all `PreToolUse` hook. Choose only material the provider may see. Exit codes are 0 for no findings, 1 for
+findings, and 2 for runner trouble. Fix confirmed findings and run tests before each new review.
+Stop after three cycles and report anything still open.

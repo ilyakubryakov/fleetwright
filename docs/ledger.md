@@ -1,10 +1,12 @@
 # Token ledger
 
-`agent-ledger import` reads local Claude Code and Codex JSONL transcripts. It
+`agent-ledger import` reads local Claude Code, Codex and Antigravity (`agy`) JSONL transcripts. It
 keeps byte offsets and imports complete lines only. Claude usage belongs to
 a message ID once, even when repeated across streaming blocks or forks. Codex
-uses the latest complete cumulative usage snapshot per session. Subagent runs
-remain distinguishable, and input, cache write, cache read and output tokens
+uses the latest complete cumulative usage snapshot per session. Antigravity
+deduplicates per-step `PLANNER_RESPONSE` usage by `(run_id, step_index)` and
+reads workspace metadata from its local summary database or history log. Subagent
+runs remain distinguishable, and input, cache write, cache read and output tokens
 are kept separate.
 
 ```mermaid

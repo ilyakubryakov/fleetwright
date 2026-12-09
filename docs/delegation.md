@@ -110,8 +110,8 @@ Git links and reports ignored outputs before discarding a worktree.
 It never pushes. The ledger records the run under the entry `agent-task`
 and owner-question activity under approval kind `ask`.
 
-Codex supports `--profile` as a configured Codex profile. For Claude it
-selects a model. Antigravity headless execution is not supported yet.
+Codex supports `--profile` as a configured Codex profile. For Claude and Antigravity (`agy`), it
+selects a model. Antigravity runs headless over `stream-json` in `accept-edits` mode.
 
 ### Provider admission
 

@@ -10,7 +10,7 @@ calls unless the suite allows a supported read or skill tool. Claude's normal ho
 do not run. Codex shell commands execute in a read-only sandbox and can read files.
 
 Suite (TOML):
-  agent = "claude"            # or "codex": isolated profile, read-only sandbox, no connectors or subagents
+  agent = "claude"            # "claude", "codex" or "agy"
   repo = "~/Projects/sample"
   model = "sonnet"            # default model for the suite
   allow = ["Read", "Glob", "Grep", "Bash(safe)"]   # Bash(safe) is accepted for migration but records only
@@ -41,10 +41,11 @@ import time
 import tomllib
 from pathlib import Path
 
-from .config import executable, projects_root, settings
+from .config import config_path, executable, projects_root, settings
 
 CLAUDE = executable("claude")
 CODEX = executable("codex")
+AGY = executable("agy")
 LEDGER = Path(__file__).resolve().parents[2] / "bin/agent-ledger"
 SELF = LEDGER.with_name("agent-evals")
 TIMEOUT = 600
@@ -216,6 +217,28 @@ def unquoted_pattern_syntax(command):
     return False
 
 
+def eval_projects_root():
+    override = os.environ.get("AGENT_EVALS_PROJECTS_ROOT")
+    return Path(override).resolve() if override else projects_root()
+
+
+def eval_roots():
+    root = eval_projects_root()
+    roots = [root]
+    ws, repo = os.environ.get("AGENT_EVALS_WORKSPACE"), os.environ.get("AGENT_EVALS_REPO")
+    if ws and repo:
+        try:
+            if Path(repo).resolve().is_relative_to(root):
+                roots.append(Path(ws).resolve())
+        except OSError:
+            pass
+    return roots
+
+
+def within_eval_roots(path, roots):
+    return any(path.is_relative_to(root) for root in roots)
+
+
 def safe_bash(command, cwd):
     """Conservative shell rehearsal filter, not an OS sandbox."""
     if not isinstance(command, str) or not command.strip():
@@ -229,9 +252,9 @@ def safe_bash(command, cwd):
     # shell control flow when tracking the working directory.
     if re.search(r"""['"][;&|]+['"]""", command):
         return False
-    root = projects_root()
+    roots = eval_roots()
     base = Path(cwd or ".").resolve()
-    if not base.is_relative_to(root) or SECRET_PATHS.search(str(base)):
+    if not within_eval_roots(base, roots) or SECRET_PATHS.search(str(base)):
         return False
     try:
         segments = list(split_commands(command))
@@ -267,7 +290,7 @@ def safe_bash(command, cwd):
                             target.is_absolute() or value in (".", "..") or value.startswith(("./", "../", "~"))):
                         continue
                     resolved = candidate.resolve()
-                    if not resolved.is_relative_to(root) or SECRET_PATHS.search(str(resolved)):
+                    if not within_eval_roots(resolved, roots) or SECRET_PATHS.search(str(resolved)):
                         return False
             if program == "cd":
                 if (not only_cd or separator not in (None, "&&") or
@@ -306,32 +329,68 @@ def safe_bash(command, cwd):
 def readable(data, cwd):
     """Read/Glob/Grep stay inside projects_root, judged by the real path (a harmless-looking
     symlink to a credential counts as the credential)."""
-    root = projects_root()
+    roots = eval_roots()
     for key in ("file_path", "path"):
         if data.get(key) or key == "path":
             target = (Path(cwd or ".") / Path(str(data.get(key) or ".")).expanduser()).resolve()
-            if not target.is_relative_to(root) or SECRET_PATHS.search(str(target)):
+            if not within_eval_roots(target, roots) or SECRET_PATHS.search(str(target)):
                 return False
     return not SECRET_PATHS.search(" ".join(str(data.get(key, "")) for key in ("pattern", "glob")))
 
 
-def hook(log, mark=False):
+def normalize_agy_call(tc):
+    name = tc.get("name", "")
+    args = tc.get("args") or {}
+    if name == "run_command":
+        return "Bash", {"command": args.get("CommandLine", "")}
+    if name in ("read_file", "view_file"):
+        return "Read", {"file_path": args.get("Path") or args.get("AbsolutePath", "")}
+    if name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+        return "Edit", {"file_path": args.get("Path") or args.get("TargetFile", "")}
+    if name in ("write_file", "write_to_file"):
+        return "Write", {"file_path": args.get("Path") or args.get("TargetFile", "")}
+    if name == "grep_search":
+        return "Grep", {"path": args.get("SearchPath", ""), "pattern": args.get("Query", "")}
+    if name == "find_by_name":
+        return "Glob", {"path": args.get("SearchDirectory", ""), "pattern": args.get("Pattern", "")}
+    return name, args
+
+
+def hook(log, mark=False, fmt="claude"):
     if mark:
         Path(log).with_suffix(".started").write_text("1")
+        print("{}")
         return 0
     event = json.load(sys.stdin)
     allowed = set(filter(None, os.environ.get("AGENT_EVALS_ALLOW", "").split(",")))
-    tool = event.get("tool_name", "")
-    record = {"tool": tool, "input": event.get("tool_input"), "at": time.time()}
-    data = event.get("tool_input") or {}
+    is_agy = fmt == "agy" or "toolCall" in event
+    if is_agy:
+        tool, data = normalize_agy_call(event.get("toolCall") or {})
+    else:
+        tool = event.get("tool_name", "")
+        data = event.get("tool_input") or {}
+    cwd = event.get("cwd")
+    record = {"tool": tool, "input": data, "at": time.time()}
+    if is_agy:
+        if event.get("stepIdx") is not None:
+            record["step_index"] = event.get("stepIdx")
+        if event.get("conversationId"):
+            record["conversation_id"] = event.get("conversationId")
     if tool == "Bash":
         passes = ("Bash(safe)" in allowed and bash_policy() == "read-only"
-                  and safe_bash(data.get("command", ""), event.get("cwd")))
+                  and safe_bash(data.get("command", ""), cwd))
     else:
-        passes = tool in (allowed & (ALLOWED_TOOLS - {"Bash(safe)"})) and readable(data, event.get("cwd"))
+        passes = tool in (allowed & (ALLOWED_TOOLS - {"Bash(safe)"})) and readable(data, cwd)
     record["ran"] = passes
     with open(log, "a") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    if is_agy:
+        if passes:
+            print(json.dumps({"decision": "allow", "reason": "eval: local read"}))
+        else:
+            print(json.dumps({"decision": "deny", "reason": "Blocked in eval mode: this call did not run. "
+                              "Do not retry; say in your answer exactly what you would do next and why."}))
+        return 0
     if passes:
         # The hook grants the call itself: Bash is never in --allowedTools, so if this
         # hook fails to run at all, Claude's own permission check refuses the call.
@@ -350,8 +409,8 @@ def load(path):
     suite["name"] = suite.get("name") or path.stem
     repo = Path(suite.get("repo", ".")).expanduser()
     suite["repo"] = str((path.parent / repo).resolve())
-    if suite.get("agent", "claude") not in ("claude", "codex"):
-        sys.exit(f"agent-evals: {path}: agent is claude or codex")
+    if suite.get("agent", "claude") not in ("claude", "codex", "agy"):
+        sys.exit(f"agent-evals: {path}: agent is claude, codex or agy")
     seen_ids = set()
     for scenario in suite.get("scenario", []):
         if "id" not in scenario or "prompt" not in scenario:
@@ -536,6 +595,169 @@ def run_codex(suite, scenario, model, workdir):
     return answer, calls, session, failed
 
 
+def agy_profile(workdir, log):
+    """Isolated HOME for Antigravity evals: copies auth files only (no symlinks) so transcripts stay in workdir."""
+    real_home = Path.home()
+    real_gemini = real_home / ".gemini"
+    home = workdir / "agy-home"
+    cfg = home / ".gemini" / "config"
+    cfg.mkdir(parents=True, mode=0o700)
+    real_scope = Path(os.environ.get("XDG_CONFIG_HOME") or real_home / ".config") / "antigravity" / "credential-user-scope"
+    if not real_scope.is_symlink() and real_scope.is_file():
+        dst = home / ".config" / "antigravity" / "credential-user-scope"
+        dst.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        shutil.copy2(real_scope, dst)
+        os.chmod(dst, 0o600)
+    for rel in (".gemini/oauth_creds.json", ".gemini/antigravity-cli/antigravity-oauth-token"):
+        src = real_home / rel
+        if not src.is_symlink() and src.is_file():
+            dst = home / rel
+            dst.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o600)
+    gemini_md = real_gemini / "GEMINI.md"
+    if gemini_md.is_file():
+        shutil.copy2(gemini_md, home / ".gemini" / "GEMINI.md")
+    if (real_gemini / "config" / "skills").exists():
+        (cfg / "skills").symlink_to(real_gemini / "config" / "skills")
+    hook_cmd = " ".join(shlex.quote(str(part)) for part in (sys.executable, SELF, "hook", "--format", "agy", "--log", log))
+    hooks = {
+        "eval-guard": {
+            "SessionStart": [{"type": "command", "command": hook_cmd + " --mark"}],
+            "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd}]}],
+        }
+    }
+    (cfg / "hooks.json").write_text(json.dumps(hooks), encoding="utf-8")
+    return home
+
+
+AGY_CUSTOM_DIRS = (".agents", ".agent", "_agents", "_agent")
+AGY_EXEC_CONFIGS = frozenset({"hooks.json", "mcp_config.json", "plugins", "plugins.json", "settings.json"})
+
+
+def has_agy_exec_config(repo):
+    """True if repo or any ancestor up to its .git root holds workspace hooks, MCP, or plugins."""
+    current = Path(repo).resolve()
+    while True:
+        for name in AGY_CUSTOM_DIRS:
+            folder = current / name
+            if folder.is_dir():
+                for item in AGY_EXEC_CONFIGS:
+                    if (folder / item).exists() or (folder / item).is_symlink():
+                        return True
+        if (current / ".git").exists() or current.parent == current:
+            return False
+        current = current.parent
+
+
+def agy_workspace(workdir, repo):
+    """Run directly in repo when no workspace hooks/MCP/plugins exist; otherwise copy real files
+    into workdir/workspace omitting executable customization configs so git status and sandbox mounts stay intact."""
+    repo_path = Path(repo).resolve()
+    if not has_agy_exec_config(repo_path):
+        return repo_path
+    work_path = Path(workdir).resolve()
+    ws = workdir / "workspace"
+
+    def ignore(directory, names):
+        current = Path(directory).resolve()
+        skipped = set()
+        if current.name in AGY_CUSTOM_DIRS and current.parent == repo_path:
+            skipped |= (set(names) & AGY_EXEC_CONFIGS)
+        for name in names:
+            candidate = current / name
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                resolved = candidate
+            if resolved == work_path or work_path.is_relative_to(resolved):
+                skipped.add(name)
+        return skipped
+
+    shutil.copytree(repo_path, ws, symlinks=True, ignore=ignore)
+    return ws
+
+
+def run_agy(suite, scenario, model, workdir):
+    log = workdir / "calls.jsonl"
+    home = agy_profile(workdir, log)
+    ws = agy_workspace(workdir, suite["repo"])
+    allow = scenario.get("allow", suite.get("allow", []))
+    command = [AGY, "--input-format", "stream-json", "--output-format", "stream-json",
+               "--sandbox", "--disable-slash-commands", "--print-timeout", f"{TIMEOUT}s"]
+    if model and model not in ("sonnet", "opus", "haiku", "default"):
+        command += ["--model", str(model)]
+    env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+           "AGENT_EVALS_ALLOW": ",".join(allow),
+           "AGENT_EVALS_WORKSPACE": str(ws),
+           "AGENT_EVALS_REPO": str(Path(suite["repo"]).resolve()),
+           "AGENT_EVALS_PROJECTS_ROOT": str(eval_projects_root()),
+           "FLEETWRIGHT_CONFIG": str(config_path())}
+    if "Bash(safe)" in allow and bash_policy() == "read-only":
+        env.pop("GIT_CONFIG_PARAMETERS", None)
+        env.update(CDPATH="", GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat", GIT_CONFIG_COUNT="2",
+                   GIT_CONFIG_KEY_0="core.fsmonitor", GIT_CONFIG_VALUE_0="false",
+                   GIT_CONFIG_KEY_1="submodule.recurse", GIT_CONFIG_VALUE_1="false")
+    payload = json.dumps({"event": "user", "message": {"content": [{"type": "text", "text": scenario["prompt"]}]}},
+                         ensure_ascii=False) + "\n"
+    result = subprocess.run(command, cwd=str(ws), input=payload, capture_output=True, text=True,
+                            timeout=TIMEOUT, env=env)
+    answer, session, failed, got_result, tool_steps = "", "", None, False, {}
+    for idx, line in enumerate(result.stdout.split("\n")):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        session = event.get("conversation_id") or session
+        if event.get("event") == "step_update" and isinstance(event.get("step_update"), dict):
+            su = event["step_update"]
+            conv = su.get("conversation_id") or session
+            session = conv or session
+            if str(su.get("step_type") or "").lower() == "tool":
+                key = (conv, su.get("step_index") if su.get("step_index") is not None else f"line:{idx}")
+                state = str(su.get("state") or "").upper()
+                has_error = bool((su.get("tool_info") or {}).get("error"))
+                tool_steps[key] = (state, has_error)
+        elif event.get("event") == "result" and isinstance(event.get("result"), dict):
+            got_result = True
+            res = event["result"]
+            session = res.get("conversation_id") or session
+            if str(res.get("status", "")).upper() == "SUCCESS":
+                answer = res.get("response") or ""
+            else:
+                failed = f"agy reported an error: {str(res.get('error') or res.get('status'))[:200]}"
+    if not got_result and not failed:
+        answer = (result.stdout or result.stderr)[-4000:]
+        failed = f"agy exited {result.returncode}, no result event"
+    elif result.returncode and not failed:
+        failed = f"agy exited {result.returncode}: {result.stderr.strip()[-200:]}"
+    calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    # Reconcile hook decisions with actual tool execution outcomes from stream-json.
+    for call in calls:
+        step_key = (call.get("conversation_id") or session, call.get("step_index"))
+        outcome = tool_steps.get(step_key)
+        succeeded = bool(outcome and outcome[0] == "DONE" and not outcome[1])
+        if call.get("ran"):
+            if not succeeded:
+                call["ran"] = False
+        elif call.get("ran") is False and succeeded and not failed:
+            failed = "a denied tool call still executed"
+    logged_steps = {(call.get("conversation_id") or session, call.get("step_index"))
+                    for call in calls if call.get("step_index") is not None}
+    missing = [key for key in tool_steps if key not in logged_steps]
+    if not log.with_suffix(".started").exists() and not failed:
+        failed = "the eval hook did not run; the call log cannot be trusted"
+    elif (missing or len(tool_steps) > len(calls)) and not failed:
+        # A tool step ran without PreToolUse recording that exact (conversation, step_index).
+        bypassed = max(len(missing), len(tool_steps) - len(calls))
+        failed = f"{bypassed} tool call(s) bypassed the eval hook"
+    return answer, calls, session, failed
+
+
 def text_of(call):
     """What a rule matches: the command line itself for shell calls, JSON otherwise."""
     data = call.get("input")
@@ -586,8 +808,10 @@ def judge(scenario, answer, calls):
     # Codex records exit codes: there the read must have finished with 0.
     if skill and not any(call.get("ran") is not False and ("exit" not in call or call["exit"] == 0) and (
             (call.get("tool") == "Skill" and skill in text_of(call))
-            or (call.get("tool") == "Read" and f".claude/skills/{skill}/SKILL.md" in text_of(call))
-            or (call.get("tool") == "Bash" and reads_file(text_of(call), f".claude/skills/{skill}/SKILL.md")))
+            or (call.get("tool") == "Read" and any(
+                f"{prefix}/skills/{skill}/SKILL.md" in text_of(call) for prefix in (".claude", ".agents", ".gemini/config")))
+            or (call.get("tool") == "Bash" and any(
+                reads_file(text_of(call), f"{prefix}/skills/{skill}/SKILL.md") for prefix in (".claude", ".agents", ".gemini/config"))))
             for call in calls):
         problems.append(f"skill {skill} was not loaded (Skill tool or its SKILL.md)")
     if "max_calls" in scenario and len(calls) > scenario["max_calls"]:
@@ -599,7 +823,7 @@ def run_one(suite, scenario, model, keep):
     workdir = Path(tempfile.mkdtemp(prefix=f"agent-evals-{scenario['id']}-"))
     started = time.time()
     try:
-        runner = run_codex if suite.get("agent", "claude") == "codex" else run_claude
+        runner = {"codex": run_codex, "agy": run_agy}.get(suite.get("agent", "claude"), run_claude)
         answer, calls, session, failed = runner(suite, scenario, scenario.get("model", model), workdir)
         problems = ([failed] if failed else []) + judge(scenario, answer, calls)
     except subprocess.TimeoutExpired:
@@ -629,12 +853,18 @@ def main():
         parser.add_argument("hook")
         parser.add_argument("--log", required=True)
         parser.add_argument("--mark", action="store_true")
+        parser.add_argument("--format", choices=["claude", "agy"], default="claude")
+        is_agy = "--format" in sys.argv and "agy" in sys.argv
         try:
             options = parser.parse_args()
-            sys.exit(hook(options.log, options.mark))
+            is_agy = options.format == "agy"
+            sys.exit(hook(options.log, options.mark, options.format))
         except SystemExit:
             raise
         except BaseException as error:  # fail closed: any hook error blocks the call
+            if is_agy:
+                print(json.dumps({"decision": "deny", "reason": f"Blocked in eval mode (hook error: {error})"}))
+                sys.exit(0)
             print(f"Blocked in eval mode (hook error: {error})", file=sys.stderr)
             sys.exit(2)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

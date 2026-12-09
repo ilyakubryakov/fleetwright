@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from .config import settings, state_dir
 
@@ -35,6 +36,8 @@ DB = Path(os.environ.get("AGENT_LEDGER_DB", state_dir() / "ledger.db"))
 # Main sessions and the subagent transcripts beside them (projects/<p>/<session>/subagents/*.jsonl).
 CLAUDE_GLOB = os.environ.get("AGENT_LEDGER_CLAUDE", str(Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / "projects/*/**/*.jsonl"))
 CODEX_GLOB = os.environ.get("AGENT_LEDGER_CODEX", str(Path(os.environ.get("CODEX_HOME") or HOME / ".codex") / "sessions/*/*/*/*.jsonl"))
+AGY_HOME = Path(os.environ.get("AGY_HOME") or HOME / ".gemini" / "antigravity-cli")
+AGY_GLOB = os.environ.get("AGENT_LEDGER_AGY", str(AGY_HOME / "brain/*/.system_generated/logs/transcript.jsonl"))
 INPUT_LIMIT = 2000
 TOKEN_COLUMNS = ("input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens")
 # Integer twentieths keep the aggregation and ordering exact. Units are relative, not dollars.
@@ -44,8 +47,11 @@ USAGE_GROUPS["day"] = "date(started, 'unixepoch', 'localtime')"
 # A refusal is the tool result itself, not a command whose output mentions the word.
 DENIED = re.compile(r"^\s*(<tool_use_error>)?\s*(Permission to use \S+ .{0,400}?has been denied|File is in a directory that is denied"
                     r"|The user doesn't want to proceed|The user rejected|This command requires approval|(PreToolUse:\S+ )?hook (error|blocked|denied)"
-                    r"|exec command rejected|rejected by (the )?user|approval (was )?denied|sandbox denied)", re.I | re.S)
+                    r"|exec command rejected|rejected by (the )?user|approval (was )?denied|sandbox denied"
+                    r"|Permission denied for \S+|permission check failed|Blocked by hook)", re.I | re.S)
 CODEX_FAILED = re.compile(r"^\s*(Exit code|Process exited with code)[: ]+[1-9]", re.I)
+AGY_FAILED = re.compile(
+    r"(?im)^(?:command exited with code [1-9]\d*\b|command failed to run:|encountered error in (?:tool|step) execution:|tool execution failed\b)")
 
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS runs (
@@ -77,6 +83,12 @@ SCHEMA = [
     # session files with the same message ids, so the first run that has it keeps its usage.
     """CREATE TABLE IF NOT EXISTS claude_usage_messages (
         message_id TEXT PRIMARY KEY, run_id TEXT NOT NULL) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS agy_usage_steps (
+        run_id TEXT NOT NULL, step_index INTEGER NOT NULL,
+        input_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
+        PRIMARY KEY (run_id, step_index)) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS agy_pending (
+        run_id TEXT PRIMARY KEY, calls TEXT NOT NULL) WITHOUT ROWID""",
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)",
 ]
 VERSION = "1"
@@ -108,6 +120,10 @@ def connect(readonly=False):
     for column in TOKEN_COLUMNS:
         if column not in columns:
             db.execute(f"ALTER TABLE runs ADD COLUMN {column} INTEGER")
+    agy_step_cols = {row[1] for row in db.execute("PRAGMA table_info(agy_usage_steps)")}
+    for column in ("input_tokens", "cache_read_tokens", "output_tokens"):
+        if column not in agy_step_cols:
+            db.execute(f"ALTER TABLE agy_usage_steps ADD COLUMN {column} INTEGER DEFAULT 0")
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='claude_usage_seen'").fetchone():
         # Recount Claude usage under the global message ids on the next import. The flag is
         # committed before the old table goes, and the recount itself clears the old totals,
@@ -206,6 +222,82 @@ def codex_run_id(path):
     return f"codex:{Path(path).stem[-36:]}"
 
 
+def agy_session_id(path):
+    p = Path(path)
+    if p.parent.name == "logs" and len(p.parents) >= 3:
+        return p.parents[2].name
+    return p.stem
+
+
+def agy_run_id(path):
+    return f"agy:{agy_session_id(path)}"
+
+
+def file_uri_path(uri):
+    if not isinstance(uri, str) or not uri:
+        return None
+    if uri.startswith("file://"):
+        parsed = urlparse(uri)
+        return unquote(parsed.path) or None
+    return uri
+
+
+def agy_metadata(paths):
+    """Read conversation workspace/parent metadata from Antigravity's local SQLite summary DB and history."""
+    meta = {}
+    roots = set()
+    for path in paths:
+        p = Path(path)
+        for parent in p.parents:
+            if parent.name == "brain" and parent.parent.is_dir():
+                roots.add(parent.parent)
+                break
+    if not roots and AGY_HOME.is_dir():
+        roots.add(AGY_HOME)
+    for root in sorted(roots):
+        summary_db = root / "conversation_summaries.db"
+        if summary_db.is_file():
+            try:
+                conn = sqlite3.connect(f"{summary_db.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+                try:
+                    rows = conn.execute(
+                        "SELECT conversation_id, workspace_uris, parent_conversation_id, app_data_dir FROM conversation_summaries"
+                    ).fetchall()
+                finally:
+                    conn.close()
+                for conv_id, uris_raw, parent_id, app_dir in rows:
+                    repo = None
+                    try:
+                        uris = json.loads(uris_raw) if uris_raw else []
+                        if isinstance(uris, list) and uris:
+                            repo = file_uri_path(uris[0])
+                    except ValueError:
+                        pass
+                    meta[conv_id] = {
+                        "repo": repo,
+                        "entry": "agy-subagent" if parent_id else (app_dir or "agy-cli"),
+                    }
+            except (OSError, sqlite3.Error):
+                pass
+        history = root / "history.jsonl"
+        if history.is_file():
+            try:
+                for line in history.read_text(encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    conv_id = item.get("conversationId")
+                    workspace = item.get("workspace")
+                    if conv_id and workspace:
+                        current = meta.setdefault(conv_id, {"repo": None, "entry": "agy-cli"})
+                        if not current.get("repo"):
+                            current["repo"] = workspace
+            except OSError:
+                pass
+    return meta
+
+
 class Importer:
     def __init__(self, db):
         self.db = db
@@ -265,6 +357,118 @@ class Importer:
     def set_usage(self, run_id, usage):
         changes = ", ".join(f"{key}=?" for key in TOKEN_COLUMNS)
         self.db.execute(f"UPDATE runs SET {changes} WHERE id=?", (*usage, run_id))
+
+    def agy_usage(self, run_id, step_index, entry):
+        if type(step_index) is not int or step_index < 0:
+            return False
+        if not any(key in entry for key in ("input_tokens", "cache_read_tokens", "output_tokens")):
+            return False
+        values = (token(entry, "input_tokens"), token(entry, "cache_read_tokens"), token(entry, "output_tokens"))
+        prev = self.db.execute(
+            "SELECT input_tokens, cache_read_tokens, output_tokens FROM agy_usage_steps WHERE run_id=? AND step_index=?",
+            (run_id, step_index)).fetchone()
+        if prev is not None:
+            old = tuple(int(v or 0) for v in prev)
+            merged = tuple(max(o, n) for o, n in zip(old, values))
+            if merged == old:
+                return False
+            self.db.execute(
+                "UPDATE agy_usage_steps SET input_tokens=?, cache_read_tokens=?, output_tokens=? WHERE run_id=? AND step_index=?",
+                (*merged, run_id, step_index))
+        else:
+            self.db.execute(
+                "INSERT INTO agy_usage_steps (run_id, step_index, input_tokens, cache_read_tokens, output_tokens) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (run_id, step_index, *values))
+        totals = self.db.execute(
+            "SELECT coalesce(sum(input_tokens), 0), 0, coalesce(sum(cache_read_tokens), 0), coalesce(sum(output_tokens), 0) "
+            "FROM agy_usage_steps WHERE run_id=?", (run_id,)).fetchone()
+        self.set_usage(run_id, totals)
+        return True
+
+    def sync_agy_meta(self, run_id, conv_id, info):
+        if info.get("repo"):
+            self.db.execute("UPDATE runs SET repo=coalesce(repo, ?) WHERE id=?", (info["repo"], run_id))
+        if conv_id:
+            self.db.execute("UPDATE runs SET session=coalesce(session, ?) WHERE id=?", (conv_id, run_id))
+        if info.get("entry") == "agy-subagent":
+            self.db.execute("UPDATE runs SET entry='agy-subagent' WHERE id=?", (run_id,))
+
+    def agy(self, path, cutoff, meta):
+        conv_id = agy_session_id(path)
+        run_id = agy_run_id(path)
+        info = meta.get(conv_id) or {}
+        prev_import = self.db.execute("SELECT offset, mark FROM imports WHERE path=?", (path,)).fetchone()
+        lines, position = self.lines(path, cutoff)
+        if lines is None:
+            self.sync_agy_meta(run_id, conv_id, info)
+            return 0
+        count = 0
+        resuming = bool(prev_import and prev_import[1] == position[2] and 0 < prev_import[0] <= position[0])
+        pending, active_step = [], -1
+        if resuming:
+            row = self.db.execute("SELECT calls FROM agy_pending WHERE run_id=?", (run_id,)).fetchone()
+            if row:
+                try:
+                    loaded = json.loads(row[0])
+                    if isinstance(loaded, dict):
+                        if type(loaded.get("step")) is int:
+                            active_step = loaded["step"]
+                        if isinstance(loaded.get("calls"), list):
+                            pending = [cid for cid in loaded["calls"] if isinstance(cid, str)]
+                    elif isinstance(loaded, list):
+                        pending = [cid for cid in loaded if isinstance(cid, str)]
+                except ValueError:
+                    pending, active_step = [], -1
+        for entry in entries(lines):
+            at = stamp(entry.get("created_at"))
+            kind = entry.get("type")
+            step_index = entry.get("step_index")
+            strictly_newer = type(step_index) is not int or step_index > active_step
+            if kind == "PLANNER_RESPONSE":
+                self.run(run_id, agent="agy", repo=info.get("repo"), session=conv_id,
+                         model=entry.get("model"), entry=info.get("entry") or "agy-cli", at=at)
+                self.agy_usage(run_id, step_index, entry)
+                tcalls = [tc for tc in (entry.get("tool_calls") or []) if isinstance(tc, dict)]
+                if strictly_newer:
+                    if type(step_index) is int:
+                        active_step = step_index
+                    pending = []
+                    for idx, tc in enumerate(tcalls):
+                        call_id = f"{run_id}:s{step_index}:t{idx}"
+                        self.call(call_id, run_id, at, tc.get("name"), tc.get("args"))
+                        pending.append(call_id)
+                        count += 1
+                elif step_index == active_step and tcalls and not pending:
+                    for idx, tc in enumerate(tcalls):
+                        call_id = f"{run_id}:s{step_index}:t{idx}"
+                        self.call(call_id, run_id, at, tc.get("name"), tc.get("args"))
+                        pending.append(call_id)
+                        count += 1
+            elif kind == "USER_INPUT":
+                self.run(run_id, agent="agy", repo=info.get("repo"), session=conv_id,
+                         entry=info.get("entry") or "agy-cli", at=at)
+                if strictly_newer:
+                    if type(step_index) is int:
+                        active_step = step_index
+                    pending = []
+            elif pending and entry.get("source") == "MODEL":
+                call_id = pending.pop(0)
+                content = str(entry.get("content") or "")
+                body = re.sub(r"^(?:Created At|Completed At):[^\n]*\n", "", content, flags=re.M)
+                status = str(entry.get("status") or "").upper()
+                if DENIED.match(body[:600]):
+                    decision = "denied"
+                elif status in ("ERROR", "FAILED", "CANCELED") or entry.get("error") or AGY_FAILED.search(body[:2000]):
+                    decision = "error"
+                else:
+                    decision = "ok"
+                self.result(call_id, body, decision != "ok", decision)
+        self.sync_agy_meta(run_id, conv_id, info)
+        self.db.execute("INSERT OR REPLACE INTO agy_pending (run_id, calls) VALUES (?, ?)",
+                        (run_id, json.dumps({"step": active_step, "calls": pending})))
+        self.done(path, position)
+        return count
 
     def claude(self, path, cutoff):
         subagent = Path(path).stem if Path(path).parent.name == "subagents" else None
@@ -345,10 +549,10 @@ class Importer:
                     found.add(claude_run_id(entry["sessionId"], subagent))
         return found
 
-    def usage_backfill(self, claude_paths, codex_paths, cutoff):
+    def usage_backfill(self, claude_paths, codex_paths, cutoff, agy_paths=()):
         """Only usage for existing runs; never advances the regular import offsets."""
         runs = {run_id for (run_id,) in self.db.execute("SELECT id FROM runs")}
-        updated = {"claude_runs": set(), "codex_runs": set()}
+        updated = {"claude_runs": set(), "codex_runs": set(), "agy_runs": set()}
         for path in claude_paths:
             subagent = Path(path).stem if Path(path).parent.name == "subagents" else None
             for entry in entries(complete_lines(path, cutoff)):
@@ -368,6 +572,13 @@ class Importer:
             if usage is not None:
                 self.set_usage(run_id, usage)
                 updated["codex_runs"].add(run_id)
+        for path in agy_paths:
+            run_id = agy_run_id(path)
+            if run_id not in runs:
+                continue
+            for entry in entries(complete_lines(path, cutoff)):
+                if entry.get("type") == "PLANNER_RESPONSE" and self.agy_usage(run_id, entry.get("step_index"), entry):
+                    updated["agy_runs"].add(run_id)
         return {key: len(value) for key, value in updated.items()}
 
     def totals(self):
@@ -417,6 +628,7 @@ def cmd_import(args):
     # fork is modified later), so copied messages stay with the original run.
     claude_paths = sorted(glob.glob(CLAUDE_GLOB, recursive=True), key=started_of)
     codex_paths = glob.glob(CODEX_GLOB)
+    agy_paths = sorted(glob.glob(AGY_GLOB, recursive=True))
     if db.execute("SELECT 1 FROM meta WHERE key='usage_recount'").fetchone():
         # Only runs whose transcripts are still on disk are recounted: Claude Code prunes old
         # transcripts, and their earlier totals must stay.
@@ -429,7 +641,7 @@ def cmd_import(args):
         db.execute("DELETE FROM meta WHERE key='usage_recount'")
         db.commit()
     if args.usage_backfill:
-        result = importer.usage_backfill(claude_paths, codex_paths, cutoff)
+        result = importer.usage_backfill(claude_paths, codex_paths, cutoff, agy_paths)
         db.commit()
         snapshot(db)
         print(json.dumps(result))
@@ -437,10 +649,13 @@ def cmd_import(args):
     claude = sum(importer.claude(path, cutoff) for path in claude_paths)
     db.commit()
     codex = sum(importer.codex(path, cutoff) for path in codex_paths)
+    db.commit()
+    meta = agy_metadata(agy_paths) if agy_paths else {}
+    agy = sum(importer.agy(path, cutoff, meta) for path in agy_paths)
     importer.totals()
     db.commit()
     snapshot(db)
-    print(json.dumps({"claude_calls": claude, "codex_calls": codex}))
+    print(json.dumps({"claude_calls": claude, "codex_calls": codex, "agy_calls": agy}))
 
 
 def snapshot(db):

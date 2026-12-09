@@ -11,6 +11,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 from . import ledger
@@ -98,7 +99,11 @@ def invocation(agent, worktree, root, extra, profile):
     if agent == "claude":
         return [binary, "-p", "--permission-mode", "acceptEdits", "--output-format", "json",
                 *(["--model", profile] if profile else []), *dirs]
-    raise ValueError("agy not supported yet")
+    if agent == "agy":
+        return [binary, "--input-format", "stream-json", "--output-format", "stream-json",
+                "--mode", "accept-edits", "--disable-slash-commands",
+                *(["--model", profile] if profile else []), *dirs]
+    raise ValueError(f"unsupported agent {agent}")
 
 
 def stop_group(process, sig):
@@ -163,10 +168,15 @@ class TaskSignals:
             signal.signal(sig, previous)
 
 
-def run(argv, brief, worktree, root, timeout, signals, record):
+def run(agent, argv, brief, worktree, root, timeout, signals, record):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("GIT_") and key not in {"TMUX", "TMUX_PANE"}}
-    with brief.open("rb") as source, (root / "stdout.log").open("wb") as out, (root / "stderr.log").open("wb") as err:
+    source_cm = (tempfile.TemporaryFile() if agent == "agy" else brief.open("rb"))
+    with source_cm as source, (root / "stdout.log").open("wb") as out, (root / "stderr.log").open("wb") as err:
+        if agent == "agy":
+            payload = {"event": "user", "message": {"content": [{"type": "text", "text": brief.read_text(encoding="utf-8")}]}}
+            source.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            source.seek(0)
         with subprocess.Popen(argv, cwd=worktree, env=env, stdin=source, stdout=out, stderr=err,
                               start_new_session=True) as process:
             signals.child = process
@@ -191,6 +201,22 @@ def final_text(agent, root):
         if path.is_file() and not path.is_symlink():
             return path.read_text(encoding="utf-8").strip()
         return ""
+    if agent == "agy":
+        final = ""
+        for line in (root / "stdout.log").read_text(encoding="utf-8", errors="replace").split("\n"):
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("event") == "result" and isinstance(event.get("result"), dict):
+                res = event["result"]
+                if str(res.get("status", "")).upper() == "SUCCESS" and isinstance(res.get("response"), str):
+                    final = res["response"].strip()
+                else:
+                    final = ""
+        return final
     try:
         result = json.loads((root / "stdout.log").read_text(encoding="utf-8"))
         final = result.get("result") if isinstance(result, dict) and not result.get("is_error") else None
@@ -258,8 +284,6 @@ def start(args):
         check_fixture(path, "--add-dir")
     for path in [repo_arg, brief_arg, *additions]:
         policy.check(path)
-    if args.agent == "agy":
-        raise ValueError("agy not supported yet")
     repo = Path(line(repo_arg, "rev-parse", "--show-toplevel")).resolve()
     check_fixture(repo, "--repo Git root")
     if fixture is not None:
@@ -306,7 +330,7 @@ def start(args):
             ready = True
             started = time.monotonic()
             signals.check()
-            record["exit_code"] = run(argv, brief, worktree, root, args.timeout, signals, record)
+            record["exit_code"] = run(args.agent, argv, brief, worktree, root, args.timeout, signals, record)
             signals.check()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures.append(str(error))
@@ -318,7 +342,7 @@ def start(args):
                 final = final_text(args.agent, root)
                 if not final:
                     failures.append("agent produced no final message")
-                elif args.agent == "claude":
+                elif args.agent in ("claude", "agy"):
                     (root / "final.md").write_text(final + "\n", encoding="utf-8")
             except (OSError, ValueError) as error:
                 failures.append(f"could not read final message: {error}")
@@ -444,7 +468,7 @@ def main():
     launch.add_argument("--brief", required=True, metavar="FILE")
     launch.add_argument("--add-dir", action="append", default=[], metavar="DIR")
     launch.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, metavar="SEC")
-    launch.add_argument("--profile", metavar="P", help="Codex profile or Claude model")
+    launch.add_argument("--profile", metavar="P", help="Codex profile, Claude model or Antigravity model")
     launch.add_argument("--title", metavar="T")
     launch.add_argument("--allow-dirty", action="store_true", help="start from HEAD without any dirty files")
     commands.add_parser("list", help="list task records as JSON lines")

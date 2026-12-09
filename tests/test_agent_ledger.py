@@ -21,11 +21,13 @@ class AgentLedger(unittest.TestCase):
         self.root = Path(tmp.name)
         (self.root / "claude/p").mkdir(parents=True)
         (self.root / "codex/2026/11/29").mkdir(parents=True)
+        (self.root / "agy/brain").mkdir(parents=True)
         self.env = {**os.environ, "AGENT_LEDGER_DB": str(self.root / "state/ledger.db"),
                     "FLEETWRIGHT_CONFIG": str(self.root / "missing.toml"),
                     "XDG_STATE_HOME": str(self.root / "xdg-state"),
                     "AGENT_LEDGER_CLAUDE": str(self.root / "claude/*/**/*.jsonl"),
-                    "AGENT_LEDGER_CODEX": str(self.root / "codex/*/*/*/*.jsonl")}
+                    "AGENT_LEDGER_CODEX": str(self.root / "codex/*/*/*/*.jsonl"),
+                    "AGENT_LEDGER_AGY": str(self.root / "agy/brain/*/.system_generated/logs/transcript.jsonl")}
 
     def run_tool(self, *args, check=True):
         result = subprocess.run([sys.executable, str(TOOL), *args], capture_output=True, text=True, env=self.env,
@@ -127,7 +129,7 @@ class AgentLedger(unittest.TestCase):
                          "decision": "approved", "channel": "terminal", "source": "unknown"}])
 
     def test_import_status_for_existing_schedulers(self):
-        self.assertEqual(json.loads(self.run_tool("import").stdout), {"claude_calls": 0, "codex_calls": 0})
+        self.assertEqual(json.loads(self.run_tool("import").stdout), {"claude_calls": 0, "codex_calls": 0, "agy_calls": 0})
         self.env["AGENT_LEDGER_DB"] = str(self.root / "state")
         self.assertEqual(self.run_tool("import", check=False).returncode, 1)
 
@@ -391,6 +393,108 @@ class AgentLedger(unittest.TestCase):
         self.assertEqual(data["approvals"][0]["channel"], "terminal")
         self.assertEqual(data["approvals"][0]["source"], "manual")
         self.assertEqual(data["findings"][0]["text"], "x")
+
+    def test_agy_import_usage_decisions_and_backfill(self):
+        conv = "11111111-2222-3333-4444-555555555555"
+        logs = self.root / f"agy/brain/{conv}/.system_generated/logs"
+        logs.mkdir(parents=True)
+        summary_db = self.root / "agy/conversation_summaries.db"
+        with closing(sqlite3.connect(summary_db)) as db, db:
+            db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, "
+                       "workspace_uris TEXT, parent_conversation_id TEXT, app_data_dir TEXT)")
+            db.execute("INSERT INTO conversation_summaries VALUES (?, ?, '', 'antigravity-cli')",
+                       (conv, json.dumps(["file:///repo/sample-gamma"])))
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        transcript = logs / "transcript.jsonl"
+        self.write(transcript, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": ts},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts,
+             "model": "gemini-4-neon-high", "input_tokens": 100, "cache_read_tokens": 50, "output_tokens": 20,
+             "tool_calls": [
+                 {"name": "run_command", "args": {"CommandLine": "ls"}},
+                 {"name": "read_file", "args": {"Path": "/secret"}},
+                 {"name": "run_command", "args": {"CommandLine": "false"}},
+             ]},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": ts,
+             "content": "Created At: x\nCompleted At: y\nREADME.md\n"},
+            {"step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": ts,
+             "content": "Created At: x\nCompleted At: y\nPermission denied for read_file(/secret)"},
+        ])
+        out = json.loads(self.run_tool("import").stdout)
+        self.assertEqual(out["agy_calls"], 3)
+        # Third call is still pending; append its failure result and import again.
+        self.write(transcript, [
+            {"step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": ts,
+             "content": "Created At: x\nCompleted At: y\nCommand exited with code 1"},
+        ], mode="a")
+        self.run_tool("import")
+        decisions = dict(self.rows("SELECT id, decision FROM calls"))
+        self.assertEqual(decisions, {
+            f"agy:{conv}:s1:t0": "ok",
+            f"agy:{conv}:s1:t1": "denied",
+            f"agy:{conv}:s1:t2": "error",
+        })
+        self.assertEqual(self.rows("SELECT agent, repo, model, entry, calls, denied, input_tokens, cache_read_tokens, output_tokens FROM runs"),
+                         [("agy", "/repo/sample-gamma", "gemini-4-neon-high", "antigravity-cli", 3, 1, 100, 50, 20)])
+        # Backfill must not double-count already recorded steps.
+        backfill = json.loads(self.run_tool("import", "--usage-backfill").stdout)
+        self.assertEqual(backfill["agy_runs"], 0)
+        self.assertEqual(self.rows("SELECT input_tokens, cache_read_tokens, output_tokens FROM runs"), [(100, 50, 20)])
+
+    def test_agy_usage_revision_interrupted_pending_late_meta_and_multiline_error(self):
+        conv = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        logs = self.root / f"agy/brain/{conv}/.system_generated/logs"
+        logs.mkdir(parents=True)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        transcript = logs / "transcript.jsonl"
+        # First import has no summary DB yet, step 1 has partial usage and an interrupted call,
+        # step 3 starts a new call whose result will arrive in the next import.
+        self.write(transcript, [
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts,
+             "model": "gemini-4-neon-high", "input_tokens": 10, "cache_read_tokens": 0, "output_tokens": 0,
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": "abandoned"}}]},
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts,
+             "model": "gemini-4-neon-high", "input_tokens": 20, "cache_read_tokens": 5, "output_tokens": 2,
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": "check"}}]},
+        ])
+        self.run_tool("import")
+        self.assertEqual(self.rows("SELECT repo, entry, input_tokens, cache_read_tokens, output_tokens FROM runs"),
+                         [(None, "agy-cli", 30, 5, 2)])
+        # Append revised usage for both step 1 (older) and step 3 (same step_index, usage-only)
+        # followed by step 3's error result: neither revision may wipe out step 3's active pending queue.
+        self.write(transcript, [
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts,
+             "model": "gemini-4-neon-high", "input_tokens": 10, "cache_read_tokens": 100, "output_tokens": 25,
+             "tool_calls": []},
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts,
+             "model": "gemini-4-neon-high", "input_tokens": 20, "cache_read_tokens": 15, "output_tokens": 5},
+            {"step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": ts,
+             "content": "Created At: x\nCompleted At: y\nTask: t1\nStatus: DONE\nCommand exited with code 1.\n"},
+        ], mode="a")
+        self.run_tool("import")
+        decisions = dict(self.rows(f"SELECT id, decision FROM calls WHERE run_id='agy:{conv}'"))
+        self.assertEqual(decisions, {
+            f"agy:{conv}:s1:t0": "pending",
+            f"agy:{conv}:s3:t0": "error",
+        })
+        # Verify revised usage on conv updated runs without double-counting.
+        self.assertEqual(self.rows(f"SELECT input_tokens, cache_read_tokens, output_tokens FROM runs WHERE id='agy:{conv}'"),
+                         [(30, 115, 30)])
+        # Late-arriving summary DB metadata must backfill repo and upgrade antigravity-cli -> agy-subagent without new lines.
+        summary_db = self.root / "agy/conversation_summaries.db"
+        with closing(sqlite3.connect(summary_db)) as db, db:
+            db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, "
+                       "workspace_uris TEXT, parent_conversation_id TEXT, app_data_dir TEXT)")
+            db.execute("INSERT INTO conversation_summaries VALUES (?, ?, '', 'antigravity-cli')",
+                       (conv, json.dumps(["file:///repo/sample-late"])))
+        self.run_tool("import")
+        # Now parent_conversation_id appears later while entry was already set to antigravity-cli.
+        with closing(sqlite3.connect(summary_db)) as db, db:
+            db.execute("UPDATE conversation_summaries SET parent_conversation_id='parent-conv' WHERE conversation_id=?",
+                       (conv,))
+        self.run_tool("import")
+        self.assertEqual(self.rows(f"SELECT repo, entry FROM runs WHERE id='agy:{conv}'"),
+                         [("/repo/sample-late", "agy-subagent")])
 
 
 if __name__ == "__main__":

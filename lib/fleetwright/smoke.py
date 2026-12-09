@@ -76,10 +76,14 @@ def run(suites, current, previous, notify=()):
                 results.append(row)
         except ValueError:
             continue
-    infrastructure = results and all(any(
-        problem.startswith(('agent run failed', 'the eval hook did not run', 'timed out',
-                            'codex exited', 'codex turn failed', 'could not run'))
-        for problem in row['problems']) for row in results)
+    infra_prefixes = ('agent run failed', 'the eval hook did not run', 'timed out',
+                      'codex exited', 'codex turn failed', 'codex reported an error',
+                      'agy exited', 'agy reported an error', 'a denied tool call still executed',
+                      'could not run')
+    infrastructure = any(
+        any(problem.startswith(infra_prefixes) or 'bypassed the eval hook' in problem
+            for problem in row['problems'])
+        for row in results)
     complete = (done.returncode in (0, 1) and len(results) == len(expected)
                 and {(row['suite'], row['id']) for row in results} == expected
                 and not infrastructure)

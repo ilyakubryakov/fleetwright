@@ -34,8 +34,13 @@ class TaskTest(unittest.TestCase):
             import json, os, subprocess, sys, time
             from pathlib import Path
             agent = Path(sys.argv[0]).name
-            print("full stdout", file=sys.stderr if agent == "claude" else sys.stdout, flush=True)
-            data = sys.stdin.read()
+            print("full stdout", file=sys.stderr if agent in ("claude", "agy") else sys.stdout, flush=True)
+            raw = sys.stdin.read()
+            if agent == "agy":
+                event = json.loads(raw.strip())
+                data = "".join(b.get("text", "") for b in (event.get("message") or {}).get("content", []))
+            else:
+                data = raw
             if "timeout" in data:
                 time.sleep(20)
             if "hold-agent" in data:
@@ -57,10 +62,13 @@ class TaskTest(unittest.TestCase):
             if "no final" not in data:
                 if agent == "codex":
                     Path(sys.argv[sys.argv.index("-o") + 1]).write_text("The final message.\n")
+                elif agent == "agy":
+                    print(json.dumps({"event": "init", "conversation_id": "conv-1"}))
+                    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "The final message."}}))
                 else:
                     print(json.dumps({"type": "result", "result": "The final message.", "is_error": False}))
         """)
-        for name in ("claude", "codex"):
+        for name in ("claude", "codex", "agy"):
             exe = programs / name
             exe.write_text(f"#!{sys.executable}\n" + fake)
             exe.chmod(0o700)
@@ -169,8 +177,26 @@ class TaskTest(unittest.TestCase):
         self.git("add", "sneaky")
         self.git("commit", "-m", "tracked link")
         self.assertIn("data class secret", self.launch(ok=False).stderr)
+        self.assertIn("data class secret", self.launch("agy", ok=False).stderr)
         self.assertFalse((self.state / "tasks").exists())
-        self.assertIn("agy not supported yet", self.launch("agy", ok=False).stderr)
+
+    def test_agy_runs_headless_stream_json_and_saves_final(self):
+        side = self.root / "side"
+        side.mkdir()
+        result = self.launch("agy", "--profile", "Gemini 4 Neon (High)", "--add-dir", str(side))
+        record = self.task_record(result)
+        worktree = Path(record["worktree"])
+        self.assertEqual(record["status"], "succeeded")
+        self.assertEqual((worktree / "result.txt").read_text(), self.brief.read_text())
+        argv = json.loads((worktree / "invocation.json").read_text())
+        self.assertEqual(argv[:6], ["--input-format", "stream-json", "--output-format", "stream-json",
+                                    "--mode", "accept-edits"])
+        self.assertIn("--disable-slash-commands", argv)
+        self.assertIn("Gemini 4 Neon (High)", argv)
+        self.assertIn(str(side.resolve()), argv)
+        self.assertEqual((self.state / "tasks" / record["id"] / "final.md").read_text(), "The final message.\n")
+        self.task("merge", record["id"], "--no-ff")
+        self.task("discard", record["id"], "--yes")
 
     def test_test_mode_pins_explicit_paths_and_symlink_targets_to_the_fixture(self):
         with tempfile.TemporaryDirectory() as external:
@@ -307,7 +333,7 @@ class TaskTest(unittest.TestCase):
         state.write_text(json.dumps(record))
         self.assertEqual(json.loads(self.task("list").stdout)["status"], "failed")
         state.write_text(json.dumps(record))
-        self.task("start", "--agent", "agy", "--repo", str(self.repo), "--brief", str(self.brief), ok=False)
+        self.task("start", "--agent", "codex", "--repo", str(self.repo), "--brief", str(self.root / "missing.md"), ok=False)
         self.assertEqual(json.loads(state.read_text())["status"], "failed")
 
     def test_nonfixture_cli_uses_real_home_state_and_policy(self):
