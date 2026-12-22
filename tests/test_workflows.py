@@ -892,6 +892,20 @@ class LauncherAndBudget(TemporaryHome):
         self.assertIn('relative to the configuration directory', outside.stderr)
         self.assertFalse((config_root.parent / 'outside').exists())
 
+    def test_permission_presets_keep_tmux_sessions_separate(self):
+        project = self.root / 'sample'
+        baseline = launcher.session_base('codex', project)
+        planned = launcher.session_base('codex', project, 'plan')
+        self.assertNotEqual(baseline, planned)
+        with patch.object(launcher, 'in_agent_server', return_value=True), patch.object(
+                launcher.subprocess, 'run', side_effect=[
+                    Mock(stdout=baseline + '\n' + planned + '-2', returncode=0), Mock(returncode=0)
+                ]) as run:
+            result = launcher.run_in_tmux('codex', ['/bin/sh'], project, permissions='plan')
+        self.assertEqual(result, 0)
+        self.assertIn('switch-client', run.call_args.args[0])
+        self.assertEqual(run.call_args.args[0][-1], '=' + planned + '-2')
+
     def test_codex_quota_rpc_uses_local_cli_fixture(self):
         fake = self.root / 'fake-codex'
         fake.write_text(

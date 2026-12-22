@@ -113,6 +113,48 @@ and owner-question activity under approval kind `ask`.
 Codex supports `--profile` as a configured Codex profile. For Claude and Antigravity (`agy`), it
 selects a model. Antigravity runs headless over `stream-json` in `accept-edits` mode.
 
+### Permission presets
+
+Preview the adapter flags with `agent-task permissions --agent codex --json`.
+Add `--session` for interactive presets, or `--mode plan` to check a single
+choice. The preview describes the requested client controls. The installed
+client and any managed rules determine enforcement.
+
+| Preset | Delegated task | Interactive session |
+| --- | --- | --- |
+| `native` | Existing adapter defaults | Existing launcher defaults |
+| `confirm` | Use an interactive session | Codex user-reviewed escalation, Claude manual permissions, or Antigravity default permissions with terminal sandbox requested |
+| `plan` | Codex read-only shell sandbox, Claude plan mode with read tools, or Antigravity plan mode with terminal sandbox requested | Same client modes, with interactive prompts where available |
+| `workspace` | Codex workspace shell sandbox with shell network access and escalations disabled | Same Codex shell controls |
+
+Claude and Antigravity plan modes describe client behavior. Antigravity's
+terminal sandbox depends on the platform and installed client. Codex's
+sandbox flags constrain shell actions. Review tool, connector and provider
+access separately when preparing the inputs to any task.
+
+```sh
+agent-task start --agent codex --permissions workspace --repo . --brief /path/to/brief.md
+agent-task start --agent claude --permissions plan --repo . --brief /path/to/brief.md
+agent --permissions confirm
+```
+
+`workspace` permits the sandbox's workspace and temporary roots. Both
+`workspace` and `plan` use the task worktree as their only explicitly supplied
+directory. A `plan` task leaves
+its findings in `final.md`. It treats worktree writes, including ignored
+by-products, as a failure and leaves them uncommitted for inspection. Use
+`agent-task show ID` to see the preset and requested startup controls.
+Interactive presets have separate tmux session names. The preset applies at
+startup; any later changes through the running client's own controls apply to
+that session. Claude's delegated plan uses the CLI's `--permission-prompts` option.
+
+The preview describes the controls in the published
+[Codex sandbox guide](https://learn.chatgpt.com/docs/sandboxing),
+[Claude permission guide](https://code.claude.com/docs/en/permissions), and
+[Antigravity CLI reference](https://antigravity.google/docs/cli/reference/).
+Codex applies these CLI overrides above model profile defaults, subject to
+[managed requirements](https://learn.chatgpt.com/docs/config-file/config-basic#configuration-precedence).
+
 ### Provider admission
 
 Define `data_classes` and `providers` together in the real account's

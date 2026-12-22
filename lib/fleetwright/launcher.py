@@ -10,6 +10,7 @@ import sys
 
 from .agents import default_agent, extra_agent_mode, interactive_prompt, launcher_agents, set_default
 from .config import agents, projects_root
+from .permissions import MODES, resolve
 
 TMUX = ['tmux', '-L', 'agents']
 FORWARD = ('PATH', 'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME',
@@ -26,9 +27,13 @@ def in_agent_server():
     return result.returncode == 0 and result.stdout.strip() == current
 
 
-def session_base(name, folder):
+def session_base(name, folder, permissions='native'):
+    identity = os.fsencode(folder)
+    if permissions != 'native':
+        name = f'{name}-{permissions}'
+        identity += b'\0' + permissions.encode()
     label = re.sub(r'[^A-Za-z0-9_-]', '_', f'{name}-{folder.name}')[:52]
-    return label + '-' + hashlib.sha256(os.fsencode(folder)).hexdigest()[:10]
+    return label + '-' + hashlib.sha256(identity).hexdigest()[:10]
 
 
 def project_dir(folder):
@@ -42,13 +47,13 @@ def project_dir(folder):
         (path / name).is_file() for name in ('CLAUDE.md', 'AGENTS.md'))), folder)
 
 
-def run_in_tmux(name, command, folder, *, new=False):
+def run_in_tmux(name, command, folder, *, new=False, permissions='native'):
     executable = shutil.which(command[0])
     if not executable:
         raise ValueError(f'{command[0]} is not installed')
     command = [executable, *command[1:]]
     nested = in_agent_server()
-    base = session_base(name, folder)
+    base = session_base(name, folder, permissions)
     listing = subprocess.run([*TMUX, 'list-sessions', '-F', '#{session_name}'],
                              capture_output=True, text=True)
     existing = set(listing.stdout.splitlines())
@@ -99,9 +104,13 @@ def main():
     known = launcher_agents()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--inline', action='store_true', help='attach in the current terminal (default)')
-    parser.add_argument('--diagnostic', action='store_true', help='start a new diagnostic session')
+    access = parser.add_mutually_exclusive_group()
+    access.add_argument('--diagnostic', action='store_true', help='start a new diagnostic session')
+    access.add_argument('--permissions', choices=MODES, help='choose a separate session permission preset')
     parser.add_argument('--prompt', help='seed a new session')
-    parser.add_argument('--set', choices=known, help='choose the default agent')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--set', choices=known, help='choose the default agent')
+    selection.add_argument('--once', choices=known, help='choose the agent for this launch')
     parser.add_argument('--which', action='store_true', help='print the effective default')
     parser.add_argument('--list', action='store_true', help='show available agents')
     parser.add_argument('--new', action='store_true', help='start another session for this project')
@@ -120,7 +129,7 @@ def main():
         set_default(args.set)
         print(f'default agent: {args.set}')
         return 0
-    chosen = default_agent()
+    chosen = args.once or default_agent()
     if args.which:
         print(chosen)
         return 0
@@ -130,7 +139,8 @@ def main():
         return 0
     if chosen not in known:
         raise ValueError('No agents configured')
-    flags = []
+    permissions = args.permissions or 'native'
+    flags = resolve(chosen, permissions, task=False).flags
     if args.diagnostic:
         flags = {
             'claude': ['--permission-mode', 'plan', '--disallowedTools', 'ExitPlanMode,Edit,Write,NotebookEdit'],
@@ -143,4 +153,5 @@ def main():
         folder = projects_root()
     command = [known[chosen], *flags, *(interactive_prompt(chosen, args.prompt) if args.prompt else [])]
     return run_in_tmux(chosen, command, project_dir(folder),
-                       new=args.new or args.prompt is not None or args.diagnostic)
+                       new=args.new or args.prompt is not None or args.diagnostic,
+                       permissions='diagnostic' if args.diagnostic else permissions)

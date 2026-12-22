@@ -8,7 +8,8 @@ try:
     from fleetwright.config import prepare_owner_cli
     prepare_owner_cli("task")
     from fleetwright.files import initialize_cli
-    initialize_cli()
+    if sys.argv[1:2] != ["permissions"]:
+        initialize_cli()
     from fleetwright.task import main
     sys.exit(main())
 except (OSError, ValueError) as error:

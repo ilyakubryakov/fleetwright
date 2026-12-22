@@ -17,6 +17,7 @@ import time
 from . import ledger
 from .config import config_path, executable, settings, state_dir
 from .files import write_json
+from .permissions import MODES, describe, resolve
 from .task_policy import Policy
 
 TASK_ID = re.compile(r"[0-9a-f]{12}")
@@ -90,18 +91,19 @@ def lock(root):
         raise ValueError("unknown task") from None
 
 
-def invocation(agent, worktree, root, extra, profile):
+def invocation(agent, worktree, root, extra, profile, preset):
     binary = executable(agent)
     dirs = [part for directory in extra for part in ("--add-dir", str(directory))]
+    flags = preset.for_task()
     if agent == "codex":
-        return [binary, "exec", "--skip-git-repo-check", "-s", "workspace-write", "-C", str(worktree),
+        return [binary, "exec", "--skip-git-repo-check", *flags, "-C", str(worktree),
                 *dirs, *(["-p", profile] if profile else []), "-o", str(root / "final.md"), "-"]
     if agent == "claude":
-        return [binary, "-p", "--permission-mode", "acceptEdits", "--output-format", "json",
+        return [binary, "-p", *flags, "--output-format", "json",
                 *(["--model", profile] if profile else []), *dirs]
     if agent == "agy":
         return [binary, "--input-format", "stream-json", "--output-format", "stream-json",
-                "--mode", "accept-edits", "--disable-slash-commands",
+                *flags, "--disable-slash-commands",
                 *(["--model", profile] if profile else []), *dirs]
     raise ValueError(f"unsupported agent {agent}")
 
@@ -266,6 +268,9 @@ def reap_tasks():
 def start(args):
     if args.timeout <= 0:
         raise ValueError("--timeout must be positive")
+    preset = resolve(args.agent, args.permissions, task=True)
+    if args.permissions in {"plan", "workspace"} and args.add_dir:
+        raise ValueError(f"the {args.permissions} preset uses one worktree and does not accept --add-dir")
     policy = Policy(settings(), args.agent)
     if not policy.configured:
         print("agent-task: no data policy configured; path admission is disabled.", file=sys.stderr)
@@ -310,12 +315,13 @@ def start(args):
     policy.worktree(repo, worktree, tree(repo, base) if policy.configured else (),
                     lambda name: os.fsdecode(git(repo, "cat-file", "blob", f"{base}:{name}").stdout))
     # Resolve before creating the worktree, since an executable can be missing.
-    argv = invocation(args.agent, worktree, root, extra, args.profile)
+    argv = invocation(args.agent, worktree, root, extra, args.profile, preset)
     title = " ".join((args.title or f"Delegated task {task_id}").split())[:160]
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     record = dict(id=task_id, repo=str(repo), main_checkout=main_checkout, worktree=str(worktree),
                   branch=branch, task_branch=ref,
                   base=base, agent=args.agent, title=title, profile=args.profile, status="running",
+                  permissions=args.permissions, permission_startup=preset.startup,
                   started=time.time(), ended=None, exit_code=None, changed_files=[], commit=None)
     with lock(root), TaskSignals() as signals:
         record.update(pid=os.getpid(), pid_identity=process_identity(os.getpid()))
@@ -352,6 +358,8 @@ def start(args):
                 record["changed_files"] = changed(worktree)
                 record["ignored_outputs"] = [item["path"] for item in changed(worktree, "--ignored=matching")
                                              if item["status"] == "!!"]
+                if args.permissions == "plan" and (record["changed_files"] or record["ignored_outputs"]):
+                    raise ValueError("the plan preset produced worktree changes; leaving them for inspection")
                 if record["changed_files"] and not signals.received:
                     git(worktree, "add", "-A", "--", ".")
                     staged = git(worktree, "diff", "--cached", "--raw", "--no-renames", "-z").stdout
@@ -405,6 +413,8 @@ def manage(args):
                 raise ValueError("task has no available worktree or commit")
             return 0
         if args.command == "merge":
+            if record.get("permissions") == "plan":
+                raise ValueError("plan tasks provide findings and are not mergeable")
             if record["status"] != "succeeded":
                 raise ValueError("only a successful, unmerged task can be merged")
             checkout = Path(line(Path.cwd(), "rev-parse", "--show-toplevel")).resolve()
@@ -469,8 +479,14 @@ def main():
     launch.add_argument("--add-dir", action="append", default=[], metavar="DIR")
     launch.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, metavar="SEC")
     launch.add_argument("--profile", metavar="P", help="Codex profile, Claude model or Antigravity model")
+    launch.add_argument("--permissions", choices=MODES, default="native", help="task permission preset")
     launch.add_argument("--title", metavar="T")
     launch.add_argument("--allow-dirty", action="store_true", help="start from HEAD without any dirty files")
+    preview = commands.add_parser("permissions", help="show adapter permission presets")
+    preview.add_argument("--agent", choices=("codex", "claude", "agy"), required=True)
+    preview.add_argument("--mode", choices=MODES)
+    preview.add_argument("--session", action="store_true", help="show interactive presets")
+    preview.add_argument("--json", action="store_true")
     commands.add_parser("list", help="list task records as JSON lines")
     for name in ("show", "diff", "merge", "discard"):
         child = commands.add_parser(name)
@@ -482,6 +498,8 @@ def main():
     args = parser.parse_args()
     action = {"start": start, "list": list_tasks}.get(args.command, manage)
     try:
+        if args.command == "permissions":
+            return describe(args.agent, args.mode, task=not args.session, as_json=args.json)
         if args.command in {"start", "list", "show"}:
             reap_tasks()
         return action(args)

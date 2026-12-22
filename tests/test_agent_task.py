@@ -42,6 +42,8 @@ class TaskTest(unittest.TestCase):
             else:
                 data = raw
             if "timeout" in data:
+                if "timeout-with-output" in data:
+                    Path("during-run").write_text("unfinished")
                 time.sleep(20)
             if "hold-agent" in data:
                 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -57,8 +59,11 @@ class TaskTest(unittest.TestCase):
             if "ignored-file" in data:
                 Path(".gitignore").write_text("ignored.txt\n")
                 Path("ignored.txt").write_text("ignored data")
-            Path("result.txt").write_text(data)
-            Path("invocation.json").write_text(json.dumps(sys.argv[1:]))
+            if "plan-fixture" not in data:
+                Path("result.txt").write_text(data)
+                Path("invocation.json").write_text(json.dumps(sys.argv[1:]))
+            else:
+                print(json.dumps(sys.argv[1:]), file=sys.stderr)
             if "no final" not in data:
                 if agent == "codex":
                     Path(sys.argv[sys.argv.index("-o") + 1]).write_text("The final message.\n")
@@ -146,6 +151,87 @@ class TaskTest(unittest.TestCase):
         self.assertEqual(argv, ["-p", "--permission-mode", "acceptEdits", "--output-format", "json",
                                 "--model", "example-model"])
         self.assertEqual((self.state / "tasks" / record["id"] / "final.md").read_text(), "The final message.\n")
+
+    def test_permission_preview_lists_supported_launches_without_creating_state(self):
+        state = self.task("permissions", "--agent", "claude", "--json")
+        rows = json.loads(state.stdout)["permissions"]
+        self.assertEqual([row["name"] for row in rows], ["native", "plan"])
+        self.assertIn("--strict-mcp-config", rows[1]["flags"])
+        self.assertFalse(self.state.exists())
+        session = self.task("permissions", "--agent", "claude", "--session", "--mode", "confirm", "--json")
+        self.assertEqual(json.loads(session.stdout)["permissions"][0]["flags"], ["--permission-mode", "manual"])
+        unsupported = self.task("permissions", "--agent", "agy", "--mode", "workspace", ok=False)
+        self.assertIn("does not support", unsupported.stderr)
+
+    def test_incompatible_task_presets_fail_before_creating_a_worktree(self):
+        for name, mode, args, expected in (
+            ("codex", "confirm", [], "requires an interactive session"),
+            ("claude", "workspace", [], "does not support"),
+            ("codex", "workspace", ["--add-dir", str(self.root)], "does not accept --add-dir"),
+            ("codex", "plan", ["--add-dir", str(self.root)], "does not accept --add-dir"),
+        ):
+            with self.subTest(agent=name, mode=mode):
+                result = self.launch(name, "--permissions", mode, *args, ok=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(expected, result.stderr)
+                self.assertFalse((self.state / "tasks").exists())
+                self.assertEqual(list(self.root.glob("project-task-*")), [])
+
+    def test_workspace_preset_sets_codex_flags_and_records_permission_mode(self):
+        record = self.task_record(self.launch("codex", "--permissions", "workspace", "--profile", "light"))
+        invocation = json.loads((Path(record["worktree"]) / "invocation.json").read_text())
+        self.assertEqual(invocation[:10], [
+            "exec", "--skip-git-repo-check", "--sandbox", "workspace-write",
+            "-c", 'approval_policy="never"',
+            "-c", "sandbox_workspace_write.network_access=false",
+            "-c", "sandbox_workspace_write.writable_roots=[]",
+        ])
+        self.assertEqual(invocation.count("--sandbox"), 1)
+        self.assertNotIn("-s", invocation)
+        self.assertEqual(record["permissions"], "workspace")
+        self.assertEqual(record["status"], "succeeded")
+
+    def test_plan_result_cannot_merge_and_worktree_changes_are_left_uncommitted(self):
+        with self.config.open("a") as stream:
+            stream.write('data_classes = []\ndata_default_class = "own"\n'
+                         '[providers]\nown = ["codex", "claude", "agy"]\n')
+        for agent in ("codex", "claude", "agy"):
+            with self.subTest(agent=agent):
+                self.brief.write_text("plan-fixture")
+                clean = self.task_record(self.launch(agent, "--permissions", "plan"))
+                self.assertEqual(clean["status"], "succeeded")
+                self.assertEqual(clean["permissions"], "plan")
+                self.assertEqual(clean["commit"], clean["base"])
+                args = json.loads((self.state / "tasks" / clean["id"] / "stderr.log").read_text().splitlines()[-1])
+                if agent == "codex":
+                    self.assertEqual(args[:6], ["exec", "--skip-git-repo-check", "--sandbox",
+                                                "read-only", "-c", 'approval_policy="never"'])
+                elif agent == "claude":
+                    self.assertEqual(args[:3], ["-p", "--permission-mode", "plan"])
+                    self.assertEqual(args[args.index("--permission-prompts") + 1], "none")
+                else:
+                    self.assertEqual(args[args.index("--mode") + 1], "plan")
+                    self.assertIn("--sandbox", args)
+                self.assertIn("not mergeable", self.task("merge", clean["id"], ok=False).stderr)
+                self.brief.write_text("ignored-file")
+                attempted = self.launch(agent, "--permissions", "plan", ok=False)
+                self.assertEqual(attempted.returncode, 1)
+                dirty = self.task_record(attempted)
+                self.assertEqual(dirty["status"], "failed")
+                self.assertIn("ignored.txt", dirty["ignored_outputs"])
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=Path(dirty["worktree"])).strip(), dirty["base"])
+
+    def test_plan_timeout_preserves_timeout_status_and_leaves_output_uncommitted(self):
+        self.brief.write_text("timeout-with-output")
+        result = self.launch("agy", "--permissions", "plan", "--timeout", "1", ok=False)
+        self.assertEqual(result.returncode, 1)
+        record = self.task_record(result)
+        self.assertEqual(record["exit_code"], 124)
+        self.assertIn("agent timed out", record["errors"])
+        self.assertIn("the plan preset produced worktree changes", " ".join(record["errors"]))
+        worktree = Path(record["worktree"])
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), record["base"])
+        self.assertEqual((worktree / "during-run").read_text(), "unfinished")
 
     def test_timeout_and_final_required(self):
         self.brief.write_text("timeout")
