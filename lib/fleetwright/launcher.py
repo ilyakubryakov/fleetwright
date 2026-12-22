@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 
-from .agents import default_agent, extra_agent_mode, interactive_prompt, set_default
+from .agents import default_agent, extra_agent_mode, interactive_prompt, launcher_agents, set_default
 from .config import agents, projects_root
 
 TMUX = ['tmux', '-L', 'agents']
@@ -92,11 +92,11 @@ def run_in_tmux(name, command, folder, *, new=False):
 
 def main():
     argv = sys.argv[1:]
-    known = agents()
     if len(argv) >= 2 and argv[0] == '--interactive-tool' and argv[1] in {'agy', 'opencode'}:
         return int(extra_agent_mode(argv[1], argv[2:]) != 'interactive')
-    if len(argv) >= 3 and argv[0] == '--tmux' and argv[1] in known:
+    if len(argv) >= 3 and argv[0] == '--tmux' and argv[1] in agents():
         return run_in_tmux(argv[1], argv[2:], Path.cwd(), new=True)
+    known = launcher_agents()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--inline', action='store_true', help='attach in the current terminal (default)')
     parser.add_argument('--diagnostic', action='store_true', help='start a new diagnostic session')

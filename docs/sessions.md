@@ -30,3 +30,22 @@ supported client's diagnostic flags. A compatible Linux systemd user
 manager can keep the server in a separate user scope. The server survives
 closing a terminal, not a reboot. Across reboots, use the agent's own
 transcript resume command and the shared project map.
+
+## Share the launcher preference
+
+When a desktop or another launcher already stores its agent choice in a
+plain-text file, put the following in `$XDG_CONFIG_HOME/fleetwright/roles.toml`
+(by default, under `~/.config`):
+
+```toml
+default_agent_file = "agent/default"
+```
+
+The launcher also looks under `~/.config/fleetwright` for the settings file
+when the XDG directory supplies no preference path. The path stays inside
+the active XDG configuration directory. The preference file contains one
+standard launcher ID on its own line: `claude`, `codex`, `agy`, or `opencode`.
+The shared launcher uses configured executable overrides for those IDs.
+`agent --which` reads that preference and `agent --set` writes it atomically.
+The configured `default_agent` supplies the initial choice before the shared
+file exists. Running tmux sessions stay available under their original names.

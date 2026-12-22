@@ -1,10 +1,12 @@
 """Project discovery and interactive launch recipes."""
 import json
+import os
+from pathlib import Path
 import re
 import shutil
 import stat
 
-from .config import agents, config_path, settings, vault_path
+from .config import DEFAULT_AGENTS, agents, config_path, read_settings, settings, vault_path
 from .files import atomic_write
 
 
@@ -61,9 +63,45 @@ def agent_folders(projects, *, strict=True, skip_groups=None):
     return sorted(found, key=lambda folder: (folder.name.casefold(), str(folder).casefold(), str(folder)))
 
 
+def default_agent_file():
+    home_config = Path.home() / '.config'
+    root = Path(os.environ.get('XDG_CONFIG_HOME') or home_config)
+    value = read_settings(root / 'fleetwright/roles.toml').get('default_agent_file')
+    if value is None and root != home_config:
+        value = read_settings(home_config / 'fleetwright/roles.toml').get('default_agent_file')
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError('roles.toml default_agent_file must be a nonempty path')
+    relative = Path(value.strip())
+    target = root / relative
+    if relative.is_absolute() or '..' in relative.parts or relative == Path('.'):
+        raise ValueError('roles.toml default_agent_file must be relative to the configuration directory')
+    if not target.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f'{target}: symlink resolves outside the configuration directory')
+    return target
+
+
+def launcher_agents():
+    known = agents()
+    if default_agent_file() is not None:
+        # A shared preference can select any standard launcher. Keep executable
+        # overrides from a local agents table, which may list only some of them.
+        return {**known, **{name: command or name for name, command in DEFAULT_AGENTS.items() if name not in known}}
+    return known
+
+
 def default_agent():
     configured = settings().get('default_agent')
-    known = agents()
+    known = launcher_agents()
+    if preference := default_agent_file():
+        try:
+            configured = preference.read_text(encoding='utf-8').strip()
+        except FileNotFoundError:
+            pass
+        else:
+            if configured not in DEFAULT_AGENTS:
+                raise ValueError(f'{preference}: expected a standard shared agent ID')
     if configured is not None:
         if configured not in known:
             raise ValueError(f'Unknown default_agent: {configured}')
@@ -73,6 +111,11 @@ def default_agent():
 
 
 def set_default(name):
+    if preference := default_agent_file():
+        if name not in DEFAULT_AGENTS:
+            raise ValueError(f'{preference}: unknown shared agent {name!r}')
+        atomic_write(preference, (name + '\n').encode('utf-8'), mode=0o600, parent_mode=0o700)
+        return
     if name not in agents():
         raise ValueError(f'Unknown agent: {name}')
     target = config_path()

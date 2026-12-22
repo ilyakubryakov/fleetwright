@@ -865,6 +865,33 @@ class LauncherAndBudget(TemporaryHome):
             self.assertIn('switch-client', run.call_args.args[0])
             self.assertEqual(run.call_args.args[0][-1], '=' + base + '-2')
 
+    def test_shared_preference_updates_launcher_without_editing_main_config(self):
+        baseline = 'default_agent = "claude"\n[agents]\ncodex = "/bin/sh"\nclaude = "/bin/sh"\ncustom = "/bin/sh"\n'
+        self.config.write_text(baseline)
+        config_root = self.root / 'config'
+        sidecar = self.root / '.config/fleetwright/roles.toml'
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text('default_agent_file = "agent/default"\n[task_profiles]\ncodex = "lead"\n')
+        env = {**self.env, 'XDG_CONFIG_HOME': str(config_root)}
+        self.assertEqual(self.cli('agent', '--which', env=env).stdout.strip(), 'claude')
+        result = self.cli('agent', '--set', 'codex', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        preference = config_root / 'agent/default'
+        self.assertEqual(preference.read_text(), 'codex\n')
+        self.assertEqual(self.config.read_text(), baseline)
+        self.assertEqual(self.cli('agent', '--which', env=env).stdout.strip(), 'codex')
+        preference.write_text('agy\n')
+        self.assertEqual(self.cli('agent', '--which', env=env).stdout.strip(), 'agy')
+        custom = self.cli('agent', '--set', 'custom', env=env)
+        self.assertNotEqual(custom.returncode, 0)
+        self.assertIn('unknown shared agent', custom.stderr)
+        self.assertEqual(preference.read_text(), 'agy\n')
+        sidecar.write_text('default_agent_file = "../outside"\n')
+        outside = self.cli('agent', '--set', 'codex', env=env)
+        self.assertNotEqual(outside.returncode, 0)
+        self.assertIn('relative to the configuration directory', outside.stderr)
+        self.assertFalse((config_root.parent / 'outside').exists())
+
     def test_codex_quota_rpc_uses_local_cli_fixture(self):
         fake = self.root / 'fake-codex'
         fake.write_text(
