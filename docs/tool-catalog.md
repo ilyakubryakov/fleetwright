@@ -71,3 +71,41 @@ rollback history. This leaves project source files and commits intact.
 `agent-tool list --json` returns each built-in entry, draft and active tool
 with its metadata, status and selected commit. Fleetwright Home's Tools tab
 uses this catalog.
+
+## Checked tool delivery
+
+Start from a committed draft. `build` creates or reuses the team card for the
+exact starting commit. Choose the worker, explicitly make it eligible to
+receive the job, and assign an independent reviewer.
+
+```sh
+agent-tool build report-check --worker codex --eligible codex --reviewer claude
+agent-team show CARD_ID
+agent-tool check report-check --commit RESULT_SHA
+agent-review --repo . --commit RESULT_SHA --reviewer claude 'Review the tool and fixture coverage'
+agent-team review CARD_ID --reviewer claude --commit RESULT_SHA --verdict approve
+agent-team merge CARD_ID --yes
+agent-tool release report-check --card CARD_ID
+```
+
+The console Tools page provides `g` to build, `G` to retry an interrupted or
+failed build, `f` to check the fixtures, and `v` to select the approved,
+merged version. A fresh check replaces earlier fixture evidence only when
+it succeeds. `release` matches the verification and team verdict against the
+same full commit and restricts the result to that tool directory.
+
+A skill fixture contains a `contains` array of text expected in its procedure.
+A CLI fixture supplies an `input` JSON value and the `expected` JSON output.
+CLI checks require a locally installed, pinned Python image and rootless
+Podman on Linux or in a Linux VM. Configure the `tool` fixture executor with
+the image ID and the Python entrypoint from that image, for example:
+
+```toml
+[isolated_executor.tool]
+image = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+entrypoint = "/usr/local/bin/python3"
+```
+
+The check invokes the committed tool in a disposable, offline container and
+compares its output with the expected value on the host. Selection does not
+run the selected tool or install it into the agent's tool configuration.

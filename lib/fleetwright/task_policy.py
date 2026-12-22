@@ -68,10 +68,12 @@ class Policy:
             for parts in rule_spellings(pattern):
                 self.rules.append((parts, tuple(part.casefold() for part in parts), label))
 
-    def check(self, path, *, resolve=True):
+    def check(self, path, *, resolve=True, require_class=False, denied_classes=()):
         # Check both spellings and their ancestors. A deny on a directory
         # applies to its descendants, even when a broader rule allows them.
         if not self.configured:
+            if require_class:
+                raise ValueError("a data admission policy is required")
             return
         path = Path(path)
         for candidate in dict.fromkeys((path, path.resolve()) if resolve else (path,)):
@@ -81,11 +83,14 @@ class Policy:
             for pattern, casefolded, label in self.rules:
                 if matches_path(parts, casefolded if folded else pattern):
                     matched = True
-                    if self.agent not in self.providers[label]:
+                    if label.casefold() in denied_classes or self.agent not in self.providers[label]:
                         raise ValueError(f"{self.agent} cannot see {candidate} (data class {label})")
-            if not matched and self.default is not None and self.agent not in self.providers[self.default]:
+            if not matched:
                 label = self.default
-                raise ValueError(f"{self.agent} cannot see {candidate} (data class {label})")
+                if label is None and require_class:
+                    raise ValueError(f"{self.agent} cannot see {candidate} (unclassified)")
+                if label is not None and (label.casefold() in denied_classes or self.agent not in self.providers[label]):
+                    raise ValueError(f"{self.agent} cannot see {candidate} (data class {label})")
 
     def walk(self, root):
         """Check existing explicit add-dir contents, including symlink targets."""

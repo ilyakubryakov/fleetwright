@@ -67,12 +67,12 @@ embeddings and budget adapters.
 
 | Page | Workflow |
 | --- | --- |
-| Roles, Permissions, Sessions | Change the lead used by new launches, inspect provider flags, set machine or project presets, and attach to tmux sessions. |
+| Roles, Permissions, Sessions | Change the lead, set machine and project routes, choose eligible reserves and inspect the actual permission preset. |
 | Tasks, Reviews, Owner | Delegate from a brief, inspect diffs, request an independent review, draft a handoff, and answer or approve through the configured owner channel. |
-| Knowledge, System | Search a local index, inspect decisions as of a date, and see installation, budget and ledger status. |
+| Knowledge, System | Search a local index, inspect decisions as of a date, and build a bounded context pack for a specific provider. |
 | OpenCode | Connect a provider through OpenCode, choose a project model or open a one-off session. |
-| Team | Assign workers and reviewers, start or link tasks, and merge reviewed commits in dependency order. |
-| Tools | Draft a skill or CLI, select a reviewed Git revision for the project, roll back and run the built-in installation report. |
+| Team | Assign workers and reviewers, set parallel and worker-time limits, and merge reviewed results in dependency order. |
+| Tools | Draft a skill or CLI, commission a worker, check a pinned revision, release an approved version and roll back. |
 
 ![Fleetwright terminal console showing the project tool catalog and a pinned tool version.](docs/images/console-tools.png)
 
@@ -81,6 +81,23 @@ OpenCode interactive sessions use their native permissions. For unattended
 worktree tasks from that lead, explicitly choose an eligible supported worker.
 See [OpenCode sessions](docs/sessions.md), [team workflow](docs/delegation.md),
 [decision archive](docs/memory.md) and [tool catalog](docs/tool-catalog.md).
+
+For delegated work that needs a separate execution environment, the `isolated`
+preset uses local rootless Podman with a pinned image and no network. You can
+project selected input paths and restrict the paths that a result can change.
+See [isolated task execution](docs/delegation.md#isolated-task-execution).
+
+### Platform captures
+
+These are captures of the actual console with disposable projects. The macOS
+check ran LaunchAgents in a user session. Debian Live ran both user timers.
+Alpine Live used the installer's manual scheduling path.
+
+| macOS arm64 | Debian 13.8 Live | Alpine 3.23.4 Live |
+| --- | --- | --- |
+| [![macOS installation diagnostics](docs/images/console-macos-doctor.png)](docs/images/console-macos-doctor.png) | [![Debian Live installation diagnostics](docs/images/console-debian-vm.png)](docs/images/console-debian-vm.png) | [![Alpine Live installation diagnostics](docs/images/console-alpine-vm.png)](docs/images/console-alpine-vm.png) |
+
+[tmux sessions captured on macOS](docs/images/console-macos-sessions.png)
 
 ## Results from the original setup
 

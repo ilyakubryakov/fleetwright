@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 
-from . import ledger
+from . import isolation, ledger
 from .config import config_path, executable, settings, state_dir
 from .files import write_json
 from .permissions import MODES, describe, resolve
@@ -24,11 +24,20 @@ TASK_ID = re.compile(r"[0-9a-f]{12}")
 DEFAULT_TIMEOUT = 3600
 
 
-def git(repo, *args, check=True):
+def git(repo, *args, check=True, isolated=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     argv = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-            "-c", "submodule.recurse=false", "-C", str(repo), *args]
-    result = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            "-c", "submodule.recurse=false", "-C", str(repo)]
+    if isolated:
+        configs = subprocess.run([*argv, "config", "--null", "--name-only", "--get-regexp", r"^filter\."],
+                                 env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+        if configs.returncode not in (0, 1):
+            raise ValueError("could not read Git filters for isolated task")
+        filters = {name.rsplit(".", 1)[0] for name in os.fsdecode(configs.stdout).split("\0") if name}
+        flags = [part for driver in sorted(filters) for setting in ("clean=", "smudge=", "process=", "required=false")
+                 for part in ("-c", f"{driver}.{setting}")]
+        argv[1:1] = flags
+    result = subprocess.run([*argv, *args], env=env, stdin=subprocess.DEVNULL, capture_output=True,
                             timeout=120)
     if check and result.returncode:
         message = result.stderr.decode(errors="replace").strip() or result.stdout.decode(errors="replace").strip()
@@ -40,8 +49,9 @@ def line(repo, *args):
     return os.fsdecode(git(repo, *args).stdout).rstrip("\n")
 
 
-def changed(repo, *flags):
-    raw = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", *flags).stdout
+def changed(repo, *flags, isolated=False):
+    raw = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", *flags,
+              isolated=isolated).stdout
     return [{"status": os.fsdecode(field[:2]), "path": os.fsdecode(field[3:])} for field in raw.split(b"\0") if field]
 
 
@@ -170,22 +180,27 @@ class TaskSignals:
             signal.signal(sig, previous)
 
 
-def run(agent, argv, brief, worktree, root, timeout, signals, record):
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith("GIT_") and key not in {"TMUX", "TMUX_PANE"}}
+def run(agent, argv, brief, worktree, root, timeout, signals, record, *, env=None, scratch=()):
+    if env is None:
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("GIT_") and key not in {"TMUX", "TMUX_PANE"}}
     source_cm = (tempfile.TemporaryFile() if agent == "agy" else brief.open("rb"))
     with source_cm as source, (root / "stdout.log").open("wb") as out, (root / "stderr.log").open("wb") as err:
         if agent == "agy":
             payload = {"event": "user", "message": {"content": [{"type": "text", "text": brief.read_text(encoding="utf-8")}]}}
             source.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
             source.seek(0)
-        with subprocess.Popen(argv, cwd=worktree, env=env, stdin=source, stdout=out, stderr=err,
-                              start_new_session=True) as process:
+        bounded = agent == "isolated"
+        stdout, stderr = (subprocess.PIPE, subprocess.PIPE) if bounded else (out, err)
+        with subprocess.Popen(argv, cwd=worktree, env=env, stdin=source, stdout=stdout, stderr=stderr,
+                              start_new_session=True, close_fds=True) as process:
             signals.child = process
             try:
                 signals.check()
                 record.update(child_pid=process.pid, child_identity=process_identity(process.pid))
                 save(root, record)
+                if bounded:
+                    return isolation.wait_bounded(process, out, err, timeout, scratch=scratch)
                 return process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 return 124
@@ -235,14 +250,33 @@ def journal(record):
                     record["profile"], record["started"], record["ended"]))
 
 
+def reap_isolated(root, record):
+    if not (record.get("isolated_container") or record.get("isolated_scratch")):
+        return
+    try:
+        if container := record.get("isolated_container"):
+            isolation.remove(container)
+            del record["isolated_container"]
+        if record.get("isolated_scratch"):
+            isolation.clean_scratch(root)
+            del record["isolated_scratch"]
+        record.pop("isolated_cleanup_error", None)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        record["isolated_cleanup_error"] = str(error)
+    save(root, record)
+
+
 def reap_tasks():
     for state in (state_dir() / "tasks").glob("*/task.json"):
-        if load(state.parent)["status"] != "running":
+        previous = load(state.parent)
+        if (previous["status"] != "running" and not previous.get("isolated_container")
+                and not previous.get("isolated_scratch")):
             continue
         try:
             with lock(state.parent):
                 record = load(state.parent)
                 if record["status"] != "running":
+                    reap_isolated(state.parent, record)
                     continue
                 identity = process_identity(record.get("pid"))
                 if identity is not None and (identity == "unknown" or not record.get("pid_identity")
@@ -255,6 +289,7 @@ def reap_tasks():
                         os.killpg(child, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                reap_isolated(state.parent, record)
                 ended = time.time()
                 record.update(status="failed", ended=ended, duration=round(ended - record["started"], 3),
                               errors=["task launcher exited without recording an outcome"])
@@ -265,11 +300,58 @@ def reap_tasks():
                 raise
 
 
+def run_isolated(executor, args, brief, worktree, root, signals, record):
+    name = f"fleetwright-task-{record['id']}-{secrets.token_hex(6)}"
+    record["isolated_scratch"] = True
+    save(root, record)
+    def clean():
+        return "isolated_container" not in record
+
+    try:
+        with isolation.snapshot(root, worktree, read_paths=executor.read_paths, cleanup=clean) as scratch:
+            workspace, output, hooks, metadata, baseline = scratch
+            record["isolated_container"] = name
+            save(root, record)
+            failure = None
+            try:
+                argv = executor.create(name, workspace, output, hooks, args.timeout + 5,
+                                       agent=args.agent, profile=args.profile)
+                signals.check()
+                record["exit_code"] = run("isolated", argv, brief, root, root, args.timeout, signals, record,
+                                          env=isolation.runtime_env(), scratch=(workspace, output))
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                failure = error
+                raise
+            finally:
+                try:
+                    isolation.remove(name, executor.binary)
+                except (OSError, ValueError, subprocess.SubprocessError) as cleanup:
+                    if failure is not None:
+                        raise ValueError(f"{failure}; isolated container cleanup pending: {cleanup}") from failure
+                    raise
+                else:
+                    del record["isolated_container"]
+                    save(root, record)
+            signals.check()
+            if record["exit_code"] == 0:
+                _, ignored = isolation.result(root, workspace, output, metadata, baseline, write_paths=executor.write_paths)
+                record["isolated_ignored_outputs"] = ignored
+    finally:
+        # A marker must survive a failed scratch cleanup so later commands can retry.
+        if clean() and all(not os.path.lexists(root / part) for part in isolation.SCRATCH_DIRS):
+            del record["isolated_scratch"]
+            save(root, record)
+    patch = root / "isolated.patch"
+    if patch.is_file() and patch.stat().st_size:
+        # Import bytes without running a host-side checkout/clean filter.
+        git(worktree, "apply", "--index", "--", str(patch), isolated=True)
+
+
 def start(args):
     if args.timeout <= 0:
         raise ValueError("--timeout must be positive")
     preset = resolve(args.agent, args.permissions, task=True)
-    if args.permissions in {"plan", "workspace"} and args.add_dir:
+    if args.permissions in {"plan", "workspace", "isolated"} and args.add_dir:
         raise ValueError(f"the {args.permissions} preset uses one worktree and does not accept --add-dir")
     policy = Policy(settings(), args.agent)
     if not policy.configured:
@@ -302,7 +384,7 @@ def start(args):
         raise ValueError("--brief must be a regular file and every --add-dir a directory")
     for path in additions:
         policy.walk(path)
-    if not args.allow_dirty and changed(repo):
+    if not args.allow_dirty and changed(repo, isolated=args.permissions == "isolated"):
         raise ValueError("source repository is dirty; commit/stash or use --allow-dirty (HEAD only)")
     branch = line(repo, "symbolic-ref", "--short", "HEAD")
     base = line(repo, "rev-parse", "--verify", "HEAD")
@@ -319,7 +401,9 @@ def start(args):
     policy.worktree(repo, worktree, tree(repo, base) if policy.configured else (),
                     lambda name: os.fsdecode(git(repo, "cat-file", "blob", f"{base}:{name}").stdout))
     # Resolve before creating the worktree, since an executable can be missing.
-    argv = invocation(args.agent, worktree, root, extra, args.profile, preset)
+    executor = isolation.Executor.load(settings(), args.agent) if args.permissions == "isolated" else None
+    if not executor:
+        argv = invocation(args.agent, worktree, root, extra, args.profile, preset)
     title = " ".join((args.title or f"Delegated task {task_id}").split())[:160]
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     record = dict(id=task_id, repo=str(repo), main_checkout=main_checkout, worktree=str(worktree),
@@ -327,6 +411,8 @@ def start(args):
                   base=base, agent=args.agent, title=title, profile=args.profile, status="running",
                   permissions=args.permissions, permission_startup=preset.startup,
                   started=time.time(), ended=None, exit_code=None, changed_files=[], commit=None)
+    if executor:
+        record["isolated_image"] = executor.image
     with lock(root), TaskSignals() as signals:
         record.update(pid=os.getpid(), pid_identity=process_identity(os.getpid()))
         save(root, record)
@@ -336,11 +422,14 @@ def start(args):
         ready = False
         try:
             signals.check()
-            git(repo, "worktree", "add", "-b", ref, str(worktree), base)
+            git(repo, "worktree", "add", "-b", ref, str(worktree), base, isolated=bool(executor))
             ready = True
             started = time.monotonic()
             signals.check()
-            record["exit_code"] = run(args.agent, argv, brief, worktree, root, args.timeout, signals, record)
+            if executor:
+                run_isolated(executor, args, brief, worktree, root, signals, record)
+            else:
+                record["exit_code"] = run(args.agent, argv, brief, worktree, root, args.timeout, signals, record)
             signals.check()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failures.append(str(error))
@@ -349,30 +438,31 @@ def start(args):
             failures.append("agent timed out" if record["exit_code"] == 124 else f"agent exited {record['exit_code']}")
         if ready:
             try:
-                final = final_text(args.agent, root)
+                final = final_text("codex" if executor else args.agent, root)
                 if not final:
                     failures.append("agent produced no final message")
-                elif args.agent in ("claude", "agy"):
+                elif not executor and args.agent in ("claude", "agy"):
                     (root / "final.md").write_text(final + "\n", encoding="utf-8")
             except (OSError, ValueError) as error:
                 failures.append(f"could not read final message: {error}")
             try:
                 if line(worktree, "symbolic-ref", "--short", "HEAD") != ref or line(worktree, "rev-parse", "HEAD") != base:
                     raise ValueError("agent changed the task branch or HEAD; leaving it for review")
-                record["changed_files"] = changed(worktree)
-                record["ignored_outputs"] = [item["path"] for item in changed(worktree, "--ignored=matching")
-                                             if item["status"] == "!!"]
+                record["changed_files"] = changed(worktree, isolated=bool(executor))
+                ignored = [item["path"] for item in changed(worktree, "--ignored=matching", isolated=bool(executor))
+                           if item["status"] == "!!"]
+                record["ignored_outputs"] = sorted(set(ignored + record.get("isolated_ignored_outputs", [])))
                 if args.permissions == "plan" and (record["changed_files"] or record["ignored_outputs"]):
                     raise ValueError("the plan preset produced worktree changes; leaving them for inspection")
                 if record["changed_files"] and not signals.received:
-                    git(worktree, "add", "-A", "--", ".")
+                    git(worktree, "add", "-A", "--", ".", isolated=bool(executor))
                     staged = git(worktree, "diff", "--cached", "--raw", "--no-renames", "-z").stdout
                     if any(meta.split()[1:2] == [b"160000"] for meta in staged.split(b"\0")[::2]):
                         raise ValueError("refusing to commit new or changed Git links (nested repositories)")
                     signals.check()
                     if staged:
                         git(worktree, "-c", "commit.gpgsign=false", "commit", "--no-status", "--no-signoff",
-                            "--no-verify", "-m", title)
+                            "--no-verify", "-m", title, isolated=bool(executor))
                 record["commit"] = line(worktree, "rev-parse", "HEAD")
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 failures.append(f"could not commit worktree: {error}")

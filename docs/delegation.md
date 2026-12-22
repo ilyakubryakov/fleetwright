@@ -217,8 +217,11 @@ reviewed, merged, and present in the new task's base. `start` requires
 explicit worker eligibility and invokes the native `agent-task` policy and
 worktree runner. It reserves a task ID and checks the target branch and base
 before launching. Repeating `start` resumes the reservation or returns the
-current attempt. Use `--retry` for a new attempt after a failed or
+current attempt. Repeat the command if it reports a busy lock before an
+attempt has started. Use `--retry` for a new attempt after a failed or
 changes-requested result, or to choose a new base after an interrupted start.
+Use `--expect-base FULL_SHA` to require the target checkout and any resumed
+reservation to use a verified commit before a worker can start.
 Use `agent-team bind CARD TASK` to link an existing task instead. A card keeps
 previous attempts and reviews, and records the active attempt's status.
 
@@ -234,3 +237,130 @@ board starts models only through an explicit `start` and leaves owner
 approvals to `agent-ask`. Direct `agent-task merge` is available for
 the standalone workflow. For team work, use `agent-team merge` to require
 the recorded review.
+
+### Team capacity and owner questions
+
+```sh
+agent-team limits --parallel 2 --starts 8 --worker-seconds 7200
+agent-team start CARD --eligible codex --brief /path/to/brief.md --timeout 900 --parallel 1
+agent-team limits --json
+agent-team escalate CARD --question 'Should this card wait for the missing dependency?' --notify
+```
+
+`limits` persists project-wide ceilings for simultaneous team work, starts,
+and reserved worker seconds. Each value accepts zero for unlimited. Raising a
+ceiling lets the board use additional capacity and leaves the reservation
+history intact. The board counts a running task linked with `bind` against
+parallel capacity, while the starts and seconds budget covers attempts
+launched by `agent-team start`. The limits apply to the team workflow;
+standalone `agent-task` launches use their own admission.
+
+Existing boards keep their cards and history. The first edit saves the new
+board format. Use a client that supports board limits for further edits.
+
+`--timeout` caps the worker's execution time for one attempt and defaults to
+one hour. The team budget accounts for that full allowance at reservation,
+including an attempt that stops before its worker starts or finishes early.
+It measures admitted work rather than cost or tokens. Replaying a reservation
+reuses its limit settings and costs nothing extra. `--retry` reserves a fresh
+attempt and charges again. A start can use `--parallel` to tighten the
+effective project limit while that attempt holds a slot. The native runner
+retains its slot if the coordinator exits. `list --json` includes the
+configured limits and current usage.
+
+Worker profiles follow the target checkout's project routing, then machine
+routing, then the default task profile. An explicit `--profile` takes
+precedence. The worker's CLI checks that the named profile is available when
+it starts. A team start can use `--permissions isolated`
+where the assigned worker has a configured isolated executor.
+
+`escalate` submits an explicit question for a blocked, failed, or unresolved
+card. `--notify` authorizes delivery through the existing configured
+`agent-ask` channel. The native question remains in the owner queue when
+notification is unavailable. Use `agent-team show CARD --json` for the
+recorded question ID and `agent-ask show ID` for the answer. Repeating the
+same question for the same card state and attempt reuses its recorded ID.
+If a concurrent submission is still in progress, retry after it finishes.
+An owner answer records a decision for the lead to act on. Card state and
+merge eligibility still follow the existing checks. Keep credentials and
+private context out of the question.
+
+To authorize notification up front, use `agent-team start CARD --eligible WORKER
+--brief BRIEF --notify-on-failure` or `N` in the Team tab. If the attempt is
+blocked or fails, Fleetwright submits a generic question through the
+configured owner channel and links it to the card. Repetition reuses the
+question for the same card state and attempt. Worker logs and the brief are
+kept out of the notification.
+
+## Isolated task execution
+
+Use the `isolated` task preset to run an unattended worker in a pinned image
+with local rootless Podman. Set up Podman on Linux or inside a dedicated Linux
+VM. Run Fleetwright in that Linux environment when the host uses macOS. The
+launcher rejects a rootful, remote or missing runtime. It does not fall back
+to the host agent. Role-based provider admission still applies to the brief
+and checkout.
+
+Provision a worker image ahead of time. Configure it under the intended task
+adapter in `config.toml` and use the fully qualified repository digest or
+the image's full SHA-256 ID. `podman image inspect --format '{{.Id}}' IMAGE`
+shows the local ID. The executor uses only locally available images.
+
+```toml
+[isolated_executor.codex]
+image = "sha256:<full-image-id>"
+entrypoint = "/usr/local/bin/fleetwright-worker"
+# Optional normalized, literal paths relative to the repository root.
+read_paths = ["src", "README.md"]
+write_paths = ["src"]
+```
+
+```sh
+agent-task permissions --agent codex --mode isolated
+agent-task start --agent codex --repo . --brief /path/to/brief.md --permissions isolated --timeout 900
+```
+
+The entrypoint reads the brief from standard input, works under `/work`,
+and writes its UTF-8 final message to `$FLEETWRIGHT_FINAL`. It receives
+`FLEETWRIGHT_AGENT`, `FLEETWRIGHT_PROFILE`, and a fixed `PATH` and `HOME`;
+its wrapper can load its own guest settings. Stdout and stderr become task
+logs. Use a worker that runs offline, such as a toolchain with an embedded
+local model and its own guest-side service. The network namespace has no
+external network access. Host credentials, Home, Git metadata and sockets
+are outside the bind mounts. Avoid images containing credentials or private
+data. The pinned image and the host's runtime and kernel are trusted parts
+of this setup.
+
+The runner binds a detached copy of the initial checkout and a result
+directory. It disables Podman's automatic mounts and inspects the declared
+mounts before launch. The worker
+runs with a mapped non-root identity, dropped capabilities, no new privileges,
+a read-only image root, temporary storage and limits for CPU, memory, process
+count and duration. Cancellation removes the container before accepting
+results. The runtime timer also limits a launch whose coordinator exits.
+Podman has no separate kernel on Linux. For stronger host separation use a
+dedicated Linux VM and keep that VM's host shares and credentials scoped.
+
+On success Fleetwright validates the returned tree and applies its patch only
+to the task worktree. It refuses special files, hard links, changed links,
+and changes to Git attributes or submodule configuration. Host Git filters
+are disabled during the import. Review and merge the resulting commit with
+the existing task commands. The preset accepts just one worktree and rejects
+`--add-dir`. Workspace transfer is capped at 256 MiB and logs at 32 MiB each.
+The runner checks both writable mounts during execution and stops workers that
+exceed 256 MiB combined, 50,000 entries or 64 levels of directories. Scratch
+uses local storage. Use a quota-backed filesystem or a dedicated VM with a
+bounded disk to enforce an aggregate limit between checks.
+
+When set, `read_paths` projects the listed files or directory trees into the
+initial worker checkout. `write_paths` limits the added, changed or deleted
+paths in a returned patch before any changes reach the original worktree.
+Omitting a list leaves its corresponding scope at the whole checkout. An
+empty read list starts with an empty workspace. An empty write list accepts
+only a report with no code changes. Excluded files stay in the task's base
+and do not become deletions. The worker can create scratch files during its
+run; only the validated Git result may leave the workspace. The outer team
+task lock stays with the host coordinator and never enters a guest process.
+New Git-ignored outputs are listed in the task record and left in the scratch
+workspace for cleanup. A returned addition that collides with an existing
+path outside the read projection fails the import before writing the patch.

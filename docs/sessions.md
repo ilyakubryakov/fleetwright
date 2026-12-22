@@ -93,5 +93,28 @@ a supported delegated worker's preset. On the console Permissions page,
 policy. `workspace` permits Codex to work unattended within its workspace
 sandbox with escalation and shell networking disabled. `native` uses the
 adapter's own permission settings. The console displays the actual flags for
-the selected adapter. A full-access agent requires a separately isolated
-execution environment with its own credentials and resource controls.
+the selected adapter. Use the `isolated` worktree preset for unrestricted
+work within a provisioned, offline guest and select the checkout paths it may
+receive or return. See [isolated task execution](delegation.md#isolated-task-execution).
+
+## Route workers and reviewers
+
+```sh
+agent-console routing --project . --profile codex=lead --reviewer claude --reserve agy --timeout 1200 --dry-run
+agent-console routing --project . --profile codex=lead --reviewer claude --reserve agy --timeout 1200
+agent-console routing --project . --json
+agent-console routing --project . --reset
+```
+
+Omit `--project` for a machine setting. Project values override machine
+values. Worker profiles inherit per agent, followed by any existing role
+profile. `--reviewer` and `--reserve` can be repeated to set an order. An
+explicit task timeout takes priority over the routing default. The console
+shows the active project and machine settings; `g` and `G` preview an edit
+before it is applied.
+
+A reserve is considered if the lead executable is unavailable. The resolved
+worker must be explicitly eligible for the job. The console confirms the
+resolved recipient and the CLI can pin it with `--expect-worker` to catch a
+change before dispatch. Role routing selects a worker before execution;
+the normal destination-specific data policy still applies to that worker.

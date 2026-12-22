@@ -62,3 +62,37 @@ Use `agent-task handoff TASK_ID` or `h` on the console Tasks page to draft a
 handoff with the task ID, permission preset, and result commit. Fill in the
 verified evidence and follow-up before saving it in the appropriate project
 note. The draft stays in the terminal until you record it.
+
+## Assemble context for a provider
+
+`fleet-search context` creates a bounded set of source-linked excerpts for one
+explicit provider. Search terms use the keyword index, with effective decisions
+first. Omit the terms to browse effective decisions only. `--at` can select an
+earlier date, and `--scope` limits the pack to decisions with that scope.
+
+```sh
+fleet-search context --provider codex -n 5 --max-bytes 5000 -- 'release policy'
+fleet-search context --provider local --at 2026-02-20 --scope release --json
+```
+
+The command uses the account's Fleetwright data admission policy, the same
+configuration used by `agent-task`. Install the Home source configuration if
+the account's configured vault or index differs from the companion search
+launcher. `--index-dir` can select a companion index, while file eligibility
+still follows the account's configured source roots and exclusions.
+
+Each source needs a class permitted for that destination, either an explicit
+path rule or the configured default class. Secret classes and sources with
+detected credentials are excluded. The known provider IDs are `claude`,
+`codex`, `agy` and `local`; each needs an explicit policy mapping. For an
+OpenCode workflow, select the actual destination provider when preparing the
+pack.
+
+Excerpts come from the current file at the indexed revision. The export skips
+source symlinks and files with multiple hard links. Drafts and
+decisions outside the reference date are excluded from export, even when
+ordinary search finds those notes. Source locations are relative to the named
+configured root and include the line number. The byte limit applies to the
+entire UTF-8 output, including source locations and JSON syntax if selected.
+The command builds locally from the keyword index and writes to stdout.
+Review the pack before passing it on, and keep it with the requested provider.

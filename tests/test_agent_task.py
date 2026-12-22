@@ -180,8 +180,9 @@ class TaskTest(unittest.TestCase):
     def test_permission_preview_lists_supported_launches_without_creating_state(self):
         state = self.task("permissions", "--agent", "claude", "--json")
         rows = json.loads(state.stdout)["permissions"]
-        self.assertEqual([row["name"] for row in rows], ["native", "plan"])
+        self.assertEqual([row["name"] for row in rows], ["native", "plan", "isolated"])
         self.assertIn("--strict-mcp-config", rows[1]["flags"])
+        self.assertIn("isolated_executor.claude", rows[2]["requires"])
         self.assertFalse(self.state.exists())
         session = self.task("permissions", "--agent", "claude", "--session", "--mode", "confirm", "--json")
         self.assertEqual(json.loads(session.stdout)["permissions"][0]["flags"], ["--permission-mode", "manual"])
@@ -194,6 +195,8 @@ class TaskTest(unittest.TestCase):
             ("claude", "workspace", [], "does not support"),
             ("codex", "workspace", ["--add-dir", str(self.root)], "does not accept --add-dir"),
             ("codex", "plan", ["--add-dir", str(self.root)], "does not accept --add-dir"),
+            ("codex", "isolated", ["--add-dir", str(self.root)], "does not accept --add-dir"),
+            ("codex", "isolated", [], "configure isolated_executor.codex"),
         ):
             with self.subTest(agent=name, mode=mode):
                 result = self.launch(name, "--permissions", mode, *args, ok=False)

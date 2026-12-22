@@ -13,14 +13,19 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import task
+from . import routing, task
 from .config import config_path, state_dir
 from .files import write_json
+from .permissions import resolve
 from .roles import task_permission, task_setting
 
 AGENTS = ("claude", "codex", "agy")
+IMPLEMENTATION_MODES = ("native", "workspace", "isolated")
 SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 RETRYABLE = {"failed", "discarded", "no-change", "changes-requested", "invalid-result"}
+ESCALATABLE = RETRYABLE | {"blocked", "merged-unreviewed", "starting"}
+LIMITS = ("parallel", "starts", "worker_seconds")
+BOARD_VERSION = 2
 
 
 def project(path):
@@ -43,10 +48,15 @@ def load_board(path):
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return []
-    if not isinstance(value, dict) or value.get("version") != 1 or not isinstance(value.get("items"), list):
+        return {"version": BOARD_VERSION, "items": [], "limits": dict.fromkeys(LIMITS, 0)}
+    if not isinstance(value, dict) or value.get("version") not in {1, BOARD_VERSION} or not isinstance(value.get("items"), list):
         raise ValueError("unsupported team board format")
-    return value["items"]
+    limits = value.get("limits", {})
+    if not isinstance(limits, dict) or any(
+        name not in LIMITS or type(count) is not int or count < 0 for name, count in limits.items()
+    ):
+        raise ValueError("invalid team board limits")
+    return {**value, "version": BOARD_VERSION, "limits": {**dict.fromkeys(LIMITS, 0), **limits}}
 
 
 @contextmanager
@@ -65,9 +75,9 @@ def locked(path, *, wait=True):
 @contextmanager
 def edit_board(path):
     with locked(path.with_suffix(".lock")):
-        items = load_board(path)
-        yield items
-        write_json(path, {"version": 1, "items": items}, indent=2, newline=True, fsync=True, fsync_parent=True)
+        board = load_board(path)
+        yield board
+        write_json(path, board, indent=2, newline=True, fsync=True, fsync_parent=True)
 
 
 def clean(text, label, limit):
@@ -125,12 +135,14 @@ def view(repo, items):
     visible = {}
     for item in items:
         ready = all(visible[dep]["status"] == "merged" for dep in item["depends_on"])
-        current = {**item, "task_id": None, "commit": None, "review": None,
+        current = {**item, "task_id": None, "base": None, "commit": None, "review": None,
                    "status": "ready" if ready else "blocked"}
         if item["attempts"]:
             task_id = item["attempts"][-1]
             current.update(task_id=task_id, status="invalid-result")
             reservation = item.get("reservation")
+            if reservation and reservation["id"] == task_id:
+                current["base"] = reservation["base"]
             directory = task.directory(task_id)
             try:
                 record = task.load(directory)
@@ -143,11 +155,56 @@ def view(repo, items):
                 review = next((event for event in reversed(item["reviews"])
                                if event["task_id"] == task_id and event["commit"] == revision
                                and event["base"] == record["base"]), None)
-                current.update(commit=revision, review=review, status=result_status(repo, record, review))
+                current.update(base=record["base"], commit=revision, review=review,
+                               status=result_status(repo, record, review))
                 if not ready and current["status"] in {"approved", "awaiting-review"}:
                     current["status"] = "blocked"
         visible[item["id"]] = current
     return visible
+
+
+def launch_lock(path, ident):
+    return path.with_suffix(f".{ident}.launch")
+
+
+def launch_in_progress(path, ident):
+    try:
+        fd = os.open(launch_lock(path, ident), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+
+def board_usage(path, board, visible, skip=None):
+    active = [row for row in visible.values() if row["id"] != skip and (
+        row["status"] == "running" or ("reservation" in row and launch_in_progress(path, row["id"]))
+    )]
+    allocation = [reservation for item in board["items"] for reservation in item.get("allocations", ())]
+    caps = [row.get("reservation", {}).get("parallel", 0) for row in active]
+    return {"active": len(active), "starts_reserved": len(allocation),
+            "worker_seconds_reserved": sum(reservation["timeout"] for reservation in allocation),
+            "effective_parallel": min((cap for cap in [board["limits"]["parallel"], *caps] if cap), default=0)}
+
+
+def require_slot(usage, requested=0):
+    limit = min((cap for cap in (requested, usage["effective_parallel"]) if cap), default=0)
+    if limit and usage["active"] >= limit:
+        raise ValueError(f"parallel limit {limit} reached ({usage['active']} active team launches)")
+
+
+def reserve_budget(board, item, reservation, usage):
+    limits = board["limits"]
+    if limits["starts"] and usage["starts_reserved"] >= limits["starts"]:
+        raise ValueError("project team start budget exhausted")
+    if limits["worker_seconds"] and usage["worker_seconds_reserved"] + reservation["timeout"] > limits["worker_seconds"]:
+        remaining = max(0, limits["worker_seconds"] - usage["worker_seconds_reserved"])
+        raise ValueError(f"project team worker budget has {remaining} seconds left; choose a smaller --timeout")
+    item.setdefault("allocations", []).append(reservation.copy())
 
 
 def add(args, items, branch):
@@ -163,19 +220,23 @@ def add(args, items, branch):
     return item
 
 
-def bind(args, repo, items, item, visible):
+def bind(args, repo, path, board, item, visible):
     old = visible[item["id"]]
     if old["task_id"] == args.task_id:
         return
+    if launch_in_progress(path, item["id"]):
+        raise ValueError("this item already has an active launch")
     if old["status"] not in RETRYABLE | {"ready"}:
         raise ValueError("this item is blocked or already has an active result")
-    if any(args.task_id in other["attempts"] for other in items):
+    if any(args.task_id in other["attempts"] for other in board["items"]):
         raise ValueError("task already belongs to a board item")
     record = task.load(task.directory(args.task_id))
     if not matches(repo, item, record):
         raise ValueError("task repository, target branch, or worker differs, or task is plan-only")
     if record["status"] == "discarded":
         raise ValueError("cannot bind a discarded task")
+    if record["status"] == "running":
+        require_slot(board_usage(path, board, visible))
     for dep in item["depends_on"]:
         prerequisite = visible[dep]
         if prerequisite["status"] != "merged" or not ancestor(repo, prerequisite["commit"], record["base"]):
@@ -219,7 +280,8 @@ def merge_or_clean(args, current, repo):
         raise ValueError((result.stderr or result.stdout).strip() or "agent-task failed")
 
 
-def prepare_launch(args, repo, items):
+def prepare_launch(args, repo, path, board):
+    items = board["items"]
     item = find(items, args.id)
     if args.eligible != item["worker"]:
         raise ValueError("the assigned worker must be explicitly eligible to receive the task")
@@ -235,40 +297,69 @@ def prepare_launch(args, repo, items):
     checkout = next((folder for folder, ref in task.worktrees(repo) if ref == target), None)
     if checkout is None:
         raise ValueError(f"check out {item['branch']} before starting this card")
-    reservation = item.get("reservation")
-    if status != "starting" or retry:
+    reuse = status == "starting" and not retry
+    reservation = item["reservation"] if reuse else None
+    expected = args.expect_base
+    if expected is not None and reuse and reservation["base"] != expected:
+        raise ValueError("the reserved attempt does not match the expected base commit; use --retry")
+    if not reuse or expected is not None:
         base = task.line(checkout, "rev-parse", "--verify", "HEAD")
-        for dep in item["depends_on"]:
-            prerequisite = visible[dep]
-            if prerequisite["status"] != "merged" or not ancestor(repo, prerequisite["commit"], base):
-                raise ValueError("task base must contain all reviewed and merged dependencies")
-        reservation = {"id": secrets.token_hex(6), "base": base}
+        if expected is not None and base != expected:
+            raise ValueError("the target checkout does not match the expected base commit")
+    worker = item["worker"]
+    permissions = args.permissions or task_permission(worker, checkout)[0] or "native"
+    if permissions not in IMPLEMENTATION_MODES:
+        raise ValueError(f"{permissions} is unavailable for implementation cards")
+    resolve(worker, permissions, task=True)
+    profile = args.profile
+    if profile is None:
+        profiles = routing.effective(checkout)["settings"]["profiles"]
+        profile = profiles.get(worker) or task_setting("task_profiles", worker)
+    if profile is not None and (not profile.strip() or not profile.isprintable()):
+        raise ValueError("the worker profile must be nonempty and printable")
+    usage = board_usage(path, board, visible, skip=item["id"])
+    if reservation is not None and "timeout" in reservation:
+        if (args.timeout is not None and args.timeout != reservation["timeout"]) or (
+            args.parallel is not None and args.parallel != reservation["parallel"]
+        ):
+            raise ValueError("the reservation already has run limits; use --retry to change them")
+        require_slot(usage, reservation["parallel"])
+    else:
+        parallel = args.parallel or 0
+        timeout = args.timeout if args.timeout is not None else task.DEFAULT_TIMEOUT
+        require_slot(usage, parallel)
+        if reservation is None:
+            for dep in item["depends_on"]:
+                prerequisite = visible[dep]
+                if prerequisite["status"] != "merged" or not ancestor(repo, prerequisite["commit"], base):
+                    raise ValueError("task base must contain all reviewed and merged dependencies")
+            reservation = {"id": secrets.token_hex(6), "base": base}
+            item["attempts"].append(reservation["id"])
+        reservation.update(timeout=timeout, parallel=parallel)
+        reserve_budget(board, item, reservation, usage)
         item["reservation"] = reservation
-        item["attempts"].append(reservation["id"])
-    return checkout, item, reservation
+    return checkout, item, reservation, permissions, profile
 
 
 def start_card(args, repo, path):
     if not task.TASK_ID.fullmatch(args.id):
         raise ValueError("invalid team item ID")
-    launch_lock = path.with_suffix(f".{args.id}.launch")
-    with locked(launch_lock, wait=False) as launch_fd:
+    if args.expect_base is not None and not SHA.fullmatch(args.expect_base):
+        raise ValueError("--expect-base needs a full Git commit ID")
+    find(load_board(path)["items"], args.id)
+    with locked(launch_lock(path, args.id), wait=False) as launch_fd:
         if launch_fd is not None:
-            with edit_board(path) as items:
-                launch = prepare_launch(args, repo, items)
+            with edit_board(path) as board:
+                launch = prepare_launch(args, repo, path, board)
             if launch is not None:
-                checkout, item, reservation = launch
+                checkout, item, reservation, permissions, profile = launch
                 worker = item["worker"]
-                permissions = args.permissions or task_permission(worker, checkout)[0] or "native"
-                if permissions not in {"native", "workspace"}:
-                    raise ValueError(f"{permissions} is unavailable for implementation cards")
-                profile = args.profile if args.profile is not None else task_setting("task_profiles", worker)
                 binary = Path(__file__).resolve().parents[2] / "bin/agent-task"
                 command = [sys.executable, str(binary), "start", "--repo", str(checkout),
                            "--brief", str(Path(args.brief).expanduser().absolute()), "--agent", worker,
                            "--task-id", reservation["id"], "--expect-branch", item["branch"],
                            "--expect-base", reservation["base"], f"--title={item['title']}",
-                           "--permissions", permissions, "--timeout", str(args.timeout)]
+                           "--permissions", permissions, "--timeout", str(reservation["timeout"])]
                 if profile is not None:
                     command.append(f"--profile={profile}")
                 # The native runner retains this lock if the coordinator exits.
@@ -276,7 +367,115 @@ def start_card(args, repo, path):
                                         pass_fds=(launch_fd,), check=False)
                 if result.returncode:
                     raise ValueError((result.stderr or result.stdout).strip() or "agent-task failed")
-        return find(view(repo, load_board(path)).values(), args.id)
+        current = find(view(repo, load_board(path)["items"]).values(), args.id)
+        status = current["status"]
+        starting = status in {"ready", "starting"} or (status == "invalid-result" and not current["commit"])
+        if launch_fd is None and (starting or (args.retry and status in RETRYABLE)):
+            raise ValueError("card launch lock is busy; repeat start")
+        if args.expect_base is not None and current["base"] != args.expect_base:
+            raise ValueError("the existing attempt does not match the expected base commit")
+        return current
+
+
+def ask_cli(repo, lock_fd, *args):
+    binary = Path(__file__).resolve().parents[2] / "bin/agent-ask"
+    env = os.environ.copy()
+    if env.get("FLEETWRIGHT_TASK_TEST") == "1":
+        env["FLEETWRIGHT_ASK_TEST"] = "1"
+    result = subprocess.run([sys.executable, "-I", str(binary), *args], cwd=repo, env=env,
+                            pass_fds=(lock_fd,), capture_output=True, text=True, timeout=60, check=False)
+    if result.returncode:
+        raise ValueError((result.stderr or result.stdout).strip() or "agent-ask failed")
+    return result
+
+
+def escalation_event(args, path, repo):
+    reason = clean(args.question, "owner question", 500)
+    with edit_board(path) as board:
+        current = find(view(repo, board["items"]).values(), args.id)
+        if current["status"] not in ESCALATABLE:
+            raise ValueError("escalate a blocked, failed, or unresolved card")
+        # A starting card with a live worker must not be escalated as abandoned.
+        if current["status"] == "starting" and launch_in_progress(path, args.id):
+            raise ValueError("the card is still starting")
+        item = find(board["items"], args.id)
+        history = item.setdefault("escalations", [])
+        key = (reason, current["task_id"], current["status"])
+        previous = next((event for event in reversed(history)
+                         if (event["reason"], event["task_id"], event["status"]) == key), None)
+        if previous is not None:
+            return previous
+        event = {"id": secrets.token_hex(6), "reason": reason, "task_id": current["task_id"],
+                 "status": current["status"], "at": time.time(), "ask_id": None}
+        history.append(event)
+        return event
+
+
+def escalate(args, repo, path):
+    if not task.TASK_ID.fullmatch(args.id):
+        raise ValueError("invalid team item ID")
+    find(load_board(path)["items"], args.id)
+    with locked(path.with_suffix(f".{args.id}.escalate"), wait=False) as fd:
+        if fd is None:
+            raise ValueError("this card's owner escalation is in progress")
+        event = escalation_event(args, path, repo)
+        if event["ask_id"] is None:
+            question = f"[Fleetwright card {args.id}/{event['id']}] {event['reason']}"
+            # Recover a native question if the board writer stopped after submission.
+            records = json.loads(ask_cli(repo, fd, "list", "--json").stdout)
+            existing = next((row["id"] for row in records if row.get("question") == question
+                             and row.get("repo") == str(repo)), None)
+            if existing is None:
+                submitted = ask_cli(repo, fd, "new", question)
+                if submitted.stderr:
+                    print(submitted.stderr.rstrip(), file=sys.stderr)
+                match = re.match(r"Asked ([0-9a-f]{16})\.", submitted.stdout)
+                if match is None:
+                    raise ValueError("agent-ask did not report an ID; see agent-ask list")
+                existing = match[1]
+            with edit_board(path) as board:
+                entry = find(board["items"], args.id)
+                find(entry["escalations"], event["id"])["ask_id"] = existing
+        items = load_board(path)["items"]
+        return find(view(repo, items).values(), args.id)
+
+
+def start_with_notification(args, repo, path):
+    try:
+        return start_card(args, repo, path)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if args.notify_on_failure:
+            try:
+                current = find(view(repo, load_board(path)["items"]).values(), args.id)
+                if current["status"] in {"blocked", "failed", "invalid-result", "starting"}:
+                    notice = argparse.Namespace(id=args.id, question="This team card needs a decision before it can continue.")
+                    escalate(notice, repo, path)
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+                print(f"Owner escalation could not be completed: {error}", file=sys.stderr)
+        raise
+
+
+def limit_value(raw):
+    value = int(raw)
+    if value < 0:
+        raise argparse.ArgumentTypeError("the limit must be zero or larger")
+    return value
+
+
+def positive(raw):
+    value = limit_value(raw)
+    if value == 0:
+        raise argparse.ArgumentTypeError("the run limit must be positive")
+    return value
+
+
+def board_limits(args, repo, path):
+    updates = {name: getattr(args, name) for name in LIMITS if getattr(args, name) is not None}
+    if updates:
+        with edit_board(path) as board:
+            board["limits"].update(updates)
+    board = load_board(path)
+    return {"limits": board["limits"], "usage": board_usage(path, board, view(repo, board["items"]))}
 
 
 def parser():
@@ -291,10 +490,13 @@ def parser():
     start = actions.add_parser("start", help="reserve and start a task with the assigned worker")
     start.add_argument("--eligible", choices=AGENTS, required=True)
     start.add_argument("--brief", required=True)
-    start.add_argument("--permissions", choices=("native", "workspace"), help="override the worker's project preset")
+    start.add_argument("--permissions", choices=IMPLEMENTATION_MODES, help="override the worker's project preset")
     start.add_argument("--profile")
-    start.add_argument("--timeout", type=int, default=task.DEFAULT_TIMEOUT)
+    start.add_argument("--timeout", type=positive, help="cap this attempt's worker time in seconds")
+    start.add_argument("--parallel", type=positive, help="tighten project parallelism while this attempt is active")
     start.add_argument("--retry", action="store_true", help="reserve a new attempt after a failed start or task")
+    start.add_argument("--expect-base", metavar="SHA", help="use only a checkout and attempt on this exact base commit")
+    start.add_argument("--notify-on-failure", action="store_true", help="send a generic owner question if this card cannot start or finish")
     bind = actions.add_parser("bind", help="link a delegated task to the card")
     verdict = actions.add_parser("review", help="record the assigned reviewer's verdict on a result")
     verdict.add_argument("--reviewer", choices=AGENTS, required=True)
@@ -304,13 +506,20 @@ def parser():
     note = actions.add_parser("note", help="leave a short handoff for another role")
     note.add_argument("--author", choices=("lead", *AGENTS), required=True)
     note.add_argument("--text", required=True)
+    limits = actions.add_parser("limits", help="show or set project launch limits (0 means unlimited)")
+    for name in LIMITS:
+        limits.add_argument("--" + name.replace("_", "-"), type=limit_value)
+    escalation = actions.add_parser("escalate", help="ask the owner about an unresolved team card")
+    escalation.add_argument("--question", required=True)
+    escalation.add_argument("--notify", action="store_true", required=True,
+                            help="explicitly submit to the configured agent-ask owner channel")
     for action in ("show", "merge", "cleanup"):
         command = actions.add_parser(action)
         if action in {"merge", "cleanup"}:
             command.add_argument("--yes", action="store_true", required=True)
     actions.add_parser("list", help="show the project board and current status")
     for action, command in actions.choices.items():
-        if action not in {"list", "add"}:
+        if action not in {"list", "add", "limits"}:
             command.add_argument("id")
         if command is bind:
             command.add_argument("task_id")
@@ -327,19 +536,26 @@ def main(argv=None):
         path = board_path(repo)
         task.reap_tasks()
         if args.action in {"list", "show"}:
-            visible = view(repo, load_board(path))
+            board = load_board(path)
+            visible = view(repo, board["items"])
             if args.action == "list":
                 if args.json:
-                    print(json.dumps({"repo": str(repo), "items": list(visible.values())}, ensure_ascii=False))
+                    print(json.dumps({"repo": str(repo), "items": list(visible.values()), "limits": board["limits"],
+                                      "usage": board_usage(path, board, visible)}, ensure_ascii=False))
                 else:
                     for row in visible.values():
                         print(f"{row['id']}  {row['status']:<18} {row['title']}")
                 return 0
             result = find(visible.values(), args.id)
         elif args.action == "start":
-            result = start_card(args, repo, path)
+            result = start_with_notification(args, repo, path)
+        elif args.action == "limits":
+            result = board_limits(args, repo, path)
+        elif args.action == "escalate":
+            result = escalate(args, repo, path)
         else:
-            with edit_board(path) as items:
+            with edit_board(path) as board:
+                items = board["items"]
                 if args.action == "add":
                     branch = task.line(location, "symbolic-ref", "--short", "HEAD")
                     item = add(args, items, branch)
@@ -348,7 +564,7 @@ def main(argv=None):
                     visible = view(repo, items)
                     current = visible[args.id]
                     if args.action == "bind":
-                        bind(args, repo, items, item, visible)
+                        bind(args, repo, path, board, item, visible)
                     elif args.action == "review":
                         review(args, item, current)
                     elif args.action == "note":

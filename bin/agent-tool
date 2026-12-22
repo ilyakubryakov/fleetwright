@@ -11,5 +11,5 @@ try:
 
     initialize_cli()
     sys.exit(main())
-except (OSError, ValueError, subprocess.SubprocessError) as error:
+except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
     sys.exit(f'agent-tool: {error}')

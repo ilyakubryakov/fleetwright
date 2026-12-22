@@ -1,5 +1,6 @@
 """Exercise the tool catalog using disposable checkouts and synthetic tools."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -51,6 +52,54 @@ class ToolCatalogTests(unittest.TestCase):
         self.git('add', '--all')
         self.git('commit', '-qm', title)
         return self.git('rev-parse', 'HEAD')
+
+    def test_build_check_review_merge_and_release_the_same_skill(self):
+        self.cli('draft', 'export-report', '--kind', 'skill', '--title', 'Export report')
+        self.commit('Draft tool')
+        stub = self.folder / 'fixture-worker'
+        stub.write_text(f'#!{sys.executable}\n'
+                        'import json, sys\nfrom pathlib import Path\n'
+                        'root = Path(".fleetwright/tools/export-report")\n'
+                        '(root / "SKILL.md").write_text("---\\nname: export-report\\n---\\n# Export\\nExport rows as CSV.\\n")\n'
+                        '(root / "fixtures/basic.json").write_text(json.dumps({"contains":["Export rows as CSV."]}))\n'
+                        'Path(sys.argv[sys.argv.index("-o") + 1]).write_text("Implemented the checked procedure.\\n")\n')
+        stub.chmod(0o700)
+        config = self.folder / 'fixture.toml'
+        config.write_text(f'state_dir = {json.dumps(str(self.state))}\n[agents]\ncodex = {json.dumps(str(stub))}\n')
+        self.env.update(FLEETWRIGHT_CONFIG=str(config), FLEETWRIGHT_TASK_TEST='1')
+
+        def team(*args):
+            result = subprocess.run([sys.executable, str(ROOT / 'bin/agent-team'), *args, '--json'], env=self.env,
+                                    cwd=self.repo, capture_output=True, text=True, check=True, timeout=30)
+            return json.loads(result.stdout)
+
+        args = ('build', 'export-report', '--worker', 'codex', '--reviewer', 'claude', '--eligible', 'codex')
+        item = json.loads(self.cli(*args).stdout)
+        self.assertEqual(item['status'], 'awaiting-review')
+        self.assertEqual(json.loads(self.cli(*args).stdout)['task_id'], item['task_id'])
+        commit, card = item['commit'], item['id']
+        denied = self.cli('release', 'export-report', '--card', card, ok=False)
+        self.assertIn('merged team card', denied.stderr)
+        team('review', card, '--reviewer', 'claude', '--commit', commit, '--verdict', 'approve')
+        team('merge', card, '--yes')
+        denied = self.cli('release', 'export-report', '--card', card, ok=False)
+        self.assertIn('exact reviewed commit before releasing', denied.stderr)
+        evidence = json.loads(self.cli('check', 'export-report', '--commit', commit).stdout)
+        self.assertEqual((evidence['kind'], evidence['commit']), ('skill', commit))
+        self.cli('release', 'export-report', '--card', card)
+        self.assertIn('Export rows as CSV.', self.cli('entry', 'export-report').stdout)
+
+    def test_failed_repeat_fixture_check_removes_the_previous_pass(self):
+        self.cli('draft', 'export-report', '--kind', 'cli', '--title', 'Export report')
+        revision = self.commit('Committed CLI draft')
+        common = Path(self.git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
+        key = hashlib.sha256(os.fsencode(common)).hexdigest()
+        marker = self.state / 'fleetwright/tool-catalog/verification' / key / f'export-report-{revision}.json'
+        marker.parent.mkdir(parents=True)
+        marker.write_text('{}')
+        result = self.cli('check', 'export-report', '--commit', revision, ok=False)
+        self.assertIn('configure isolated_executor.tool', result.stderr)
+        self.assertFalse(marker.exists())
 
     def test_create_two_revisions_activate_and_roll_back_exact_blob(self):
         brief = self.folder / 'brief.md'

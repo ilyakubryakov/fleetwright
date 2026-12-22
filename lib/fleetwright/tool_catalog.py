@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from . import task
 from .config import state_dir
 from .files import atomic_write, write_json
+from .routing import WORKERS
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = Path('.fleetwright/tools')
@@ -242,14 +243,22 @@ def draft(repo, args):
     if path.resolve() != path:
         raise ValueError(f'{CATALOG} must stay in the project checkout')
     brief = (bounded_read(args.brief, MAX_METADATA).decode('utf-8') if args.brief else title + '\n')
+    rules = ('Keep changes under this tool directory. Implement a Python entry point that reads one JSON value '
+             'from stdin and writes one JSON value to stdout. Each fixture needs input and expected keys.'
+             if args.kind == 'cli' else
+             'Keep changes under this tool directory. Write the named procedure in SKILL.md and provide a '
+             'contains array of expected procedure text in each JSON fixture.')
     record = {'id': ident, 'kind': args.kind, 'title': title,
               'description': f'Draft for {title}', 'owner': 'project', 'version': '0.1.0', 'scope': 'project',
               'permissions': [], 'inputs': [], 'outputs': [], 'examples': [], 'fixtures': ['fixtures/basic.json']}
     metadata(json.dumps(record).encode(), ident)
     path.mkdir(mode=0o700, parents=True)
     write_json(path / 'manifest.json', record, indent=2, newline=True, replace=False)
-    write_json(path / 'fixtures/basic.json', {'input': {}, 'expected': {}}, indent=2, newline=True, replace=False)
+    fixture = {'input': {}, 'expected': {}} if args.kind == 'cli' else {'contains': []}
+    write_json(path / 'fixtures/basic.json', fixture, indent=2, newline=True, replace=False)
     atomic_write(path / 'BRIEF.md', brief, replace=False)
+    task_brief = f'Implement the committed draft in {path.relative_to(repo)}. Read its BRIEF.md.\n\n{rules}\n'
+    atomic_write(path / 'TASK.md', task_brief, replace=False)
     body = (f'---\nname: {ident}\ndescription: "Draft for {ident}"\n---\n\n# {title}\n\n'
             'Complete this skill from `BRIEF.md` and validate it with the fixture.\n') if args.kind == 'skill' else (
             '#!/usr/bin/env python3\n\n'
@@ -322,6 +331,20 @@ def main(argv=None):
     clear.add_argument('id')
     entry = commands.add_parser('entry', help='read the Git blob of an active tool')
     entry.add_argument('id')
+    build = commands.add_parser('build', help='assign the committed draft to an explicitly permitted worker')
+    build.add_argument('id')
+    build.add_argument('--worker', required=True, choices=WORKERS)
+    build.add_argument('--reviewer', required=True, choices=WORKERS)
+    build.add_argument('--eligible', required=True, choices=WORKERS)
+    build.add_argument('--timeout', type=int)
+    build.add_argument('--permissions', choices=('native', 'workspace', 'isolated'))
+    build.add_argument('--retry', action='store_true')
+    check = commands.add_parser('check', help='verify the fixtures of a pinned tool version')
+    check.add_argument('id')
+    check.add_argument('--commit', required=True)
+    release = commands.add_parser('release', help='activate a merged, independently approved and fixture-checked tool')
+    release.add_argument('id')
+    release.add_argument('--card', required=True)
     commands.add_parser('report', help='run the built-in read-only installation report')
     args = parser.parse_args(argv)
     if args.command == 'report':
@@ -338,6 +361,14 @@ def main(argv=None):
             return rollback(repo, args.id)
         if args.command == 'deactivate':
             return deactivate(repo, args.id)
+        if args.command in ('build', 'check', 'release'):
+            from . import tool_flow
+
+            if args.command == 'release':
+                return tool_flow.release(repo, args)
+            data = tool_flow.commission(repo, args) if args.command == 'build' else tool_flow.verify(repo, args.id, args.commit)
+            print(json.dumps(data, ensure_ascii=False))
+            return 0
         histories = registry(registry_path(repo)) if repo is not None else {}
         if args.command == 'list':
             result = list(rows(repo, histories))

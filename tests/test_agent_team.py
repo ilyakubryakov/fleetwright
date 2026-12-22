@@ -48,7 +48,10 @@ class TeamTest(unittest.TestCase):
         config = folder / "config.toml"
         config.write_text(f'state_dir = "{self.state}"\n[agents]\ncodex = "{worker}"\n')
         self.env = {**os.environ, "FLEETWRIGHT_CONFIG": str(config), "FLEETWRIGHT_TASK_TEST": "1",
-                    "TEAM_TEST_READY": str(self.ready), "TEAM_TEST_RELEASE": str(self.release)}
+                    "TEAM_TEST_READY": str(self.ready), "TEAM_TEST_RELEASE": str(self.release),
+                    "XDG_CONFIG_HOME": str(folder / "config")}
+        self.env.pop("TMUX", None)
+        self.env.pop("TMUX_PANE", None)
 
     def git(self, *args, cwd=None):
         result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd or self.repo,
@@ -169,6 +172,192 @@ class TeamTest(unittest.TestCase):
         retry = self.board(*start, "--retry")
         self.assertEqual(retry["status"], "awaiting-review")
         self.assertEqual(retry["attempts"], [reserved["task_id"], retry["task_id"]])
+
+    def test_explicit_base_checks_fresh_and_existing_reservations_before_spending_budget(self):
+        ident = self.add("Begin from a verified draft")
+        args = ("start", ident, "--eligible", "codex", "--brief", str(self.brief))
+        original = self.git("rev-parse", "HEAD")
+        self.board("limits", "--starts", "2")
+        self.assertIn("expected base commit", self.board(*args, "--expect-base", "0" * len(original), ok=False))
+        self.assertEqual(self.board("limits")["usage"]["starts_reserved"], 0)
+        self.assertEqual(self.board("show", ident)["attempts"], [])
+
+        self.brief.unlink()
+        self.board(*args, "--expect-base", original, ok=False)
+        reserved = self.board("show", ident)
+        self.assertEqual(reserved["base"], original)
+        self.brief.write_text("Fixture task result\n")
+        self.git("commit", "--allow-empty", "-m", "New target base")
+        updated = self.git("rev-parse", "HEAD")
+        self.assertIn("reserved attempt", self.board(*args, "--expect-base", updated, ok=False))
+        self.assertIn("target checkout", self.board(*args, "--expect-base", original, ok=False))
+        self.assertEqual(self.board("show", ident)["attempts"], [reserved["task_id"]])
+        self.assertEqual(self.board("limits")["usage"]["starts_reserved"], 1)
+
+        finished = self.board(*args, "--expect-base", updated, "--retry")
+        self.assertEqual(finished["status"], "awaiting-review")
+        self.assertEqual(finished["base"], updated)
+        self.assertIn("existing attempt", self.board(*args, "--expect-base", original, ok=False))
+        self.assertEqual(self.board("limits")["usage"]["starts_reserved"], 2)
+
+    def test_worker_profile_uses_project_routing_unless_explicit(self):
+        first = self.add("Set up project profile")
+        second = self.add("Override project profile")
+        self.cli("agent-console", "routing", "--profile", "codex=machine")
+        self.cli("agent-console", "routing", "--project", ".", "--profile", "codex=project")
+        for card, expected, extra in ((first, "project", ()), (second, "explicit", ("--profile", "explicit"))):
+            result = self.board("start", card, "--eligible", "codex", "--brief", str(self.brief), *extra)
+            task_record = json.loads(self.cli("agent-task", "show", result["task_id"]).stdout)
+            self.assertEqual(task_record["profile"], expected)
+
+    def test_worker_profile_follows_the_target_linked_checkout(self):
+        linked = self.repo.parent / "release-worktree"
+        self.git("worktree", "add", "-b", "release", str(linked))
+        self.cli("agent-console", "routing", "--project", ".", "--profile", "codex=main-checkout")
+        self.cli("agent-console", "routing", "--project", ".", "--profile", "codex=target-checkout", cwd=linked)
+        card = self.board("add", "--title", "Implement in release", "--worker", "codex",
+                          "--reviewer", "claude", cwd=linked)["id"]
+        result = self.board("start", card, "--eligible", "codex", "--brief", str(self.brief))
+        record = json.loads(self.cli("agent-task", "show", result["task_id"]).stdout)
+        self.assertEqual((record["branch"], record["profile"]), ("release", "target-checkout"))
+
+    def test_unsupported_implementation_mode_does_not_spend_budget(self):
+        ident = self.board("add", "--title", "Implement", "--worker", "claude", "--reviewer", "codex")["id"]
+        self.board("limits", "--starts", "1")
+        error = self.board("start", ident, "--eligible", "claude", "--brief", str(self.brief),
+                           "--permissions", "workspace", ok=False)
+        self.assertIn("does not support", error)
+        self.assertEqual(self.board("show", ident)["attempts"], [])
+        self.assertEqual(self.board("limits")["usage"]["starts_reserved"], 0)
+        error = self.board("start", ident, "--eligible", "claude", "--brief", str(self.brief),
+                           "--profile", " ", ok=False)
+        self.assertIn("profile must be nonempty", error)
+        self.assertEqual(self.board("limits")["usage"]["starts_reserved"], 0)
+
+    def test_project_budget_counts_reservations_once_including_an_interrupted_launch(self):
+        first = self.add("Implement primary change")
+        second = self.add("Implement follow-up")
+        self.board("limits", "--starts", "1", "--worker-seconds", "20")
+        command = ("start", first, "--eligible", "codex", "--brief", str(self.brief))
+        saved = self.brief.read_text()
+        self.brief.unlink()
+        self.board(*command, "--timeout", "9", ok=False)
+        reservation = self.board("show", first)
+        self.assertIn("already has run limits", self.board(*command, "--timeout", "8", ok=False))
+        self.brief.write_text(saved)
+        completed = self.board(*command)
+        self.assertEqual(completed["task_id"], reservation["task_id"])
+        self.assertEqual(self.board("limits")["usage"], {"active": 0, "starts_reserved": 1,
+                                                       "worker_seconds_reserved": 9, "effective_parallel": 0})
+
+        command = ("start", second, "--eligible", "codex", "--brief", str(self.brief))
+        self.assertIn("start budget exhausted", self.board(*command, "--timeout", "11", ok=False))
+        self.board("limits", "--starts", "2")
+        self.assertIn("11 seconds left", self.board(*command, "--timeout", "12", ok=False))
+        self.assertEqual(self.board("show", second)["attempts"], [])
+        self.board(*command, "--timeout", "11")
+        self.assertEqual(self.board("list")["usage"]["worker_seconds_reserved"], 20)
+        self.assertEqual(self.board("limits", "--starts", "0")["usage"]["starts_reserved"], 2)
+
+    def test_existing_board_migrates_on_edit_and_keeps_cards(self):
+        ident = self.add("Existing card")
+        path = next((self.state / "teams").glob("*.json"))
+        raw = json.loads(path.read_text())
+        raw["version"] = 1
+        raw.pop("limits")
+        path.write_text(json.dumps(raw))
+        self.assertEqual(self.board("limits")["limits"], {"parallel": 0, "starts": 0, "worker_seconds": 0})
+        self.assertEqual(json.loads(path.read_text())["version"], 1)
+        self.board("limits", "--parallel", "2")
+        migrated = json.loads(path.read_text())
+        self.assertEqual(migrated["version"], 2)
+        self.assertEqual(migrated["items"][0]["id"], ident)
+        self.assertEqual(migrated["limits"]["parallel"], 2)
+
+    def test_live_run_can_tighten_the_project_parallel_limit(self):
+        first = self.add("First worker")
+        second = self.add("Second worker")
+        self.board("limits", "--parallel", "2")
+        self.brief.write_text("wait for release\n")
+        args = ("start", first, "--eligible", "codex", "--brief", str(self.brief), "--parallel", "1")
+        with subprocess.Popen([sys.executable, str(ROOT / "bin/agent-team"), *args], cwd=self.repo,
+                              env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as worker:
+            try:
+                deadline = time.monotonic() + 5
+                while not self.ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(self.ready.exists())
+                usage = self.board("list")["usage"]
+                self.assertEqual((usage["active"], usage["effective_parallel"]), (1, 1))
+                denied = self.board("start", second, "--eligible", "codex", "--brief", str(self.brief), ok=False)
+                self.assertIn("parallel limit 1", denied)
+                self.assertEqual(self.board("show", second)["attempts"], [])
+            finally:
+                self.release.touch()
+            self.assertEqual(worker.wait(timeout=10), 0, worker.stderr.read())
+        self.assertEqual(self.board("list")["usage"]["effective_parallel"], 2)
+        self.assertEqual(self.board("start", second, "--eligible", "codex", "--brief", str(self.brief))["status"],
+                         "awaiting-review")
+
+    def test_start_rejects_a_transient_lock_on_an_unlaunched_reservation(self):
+        ident = self.add("Launch retry")
+        args = ("start", ident, "--eligible", "codex", "--brief", str(self.brief))
+        saved = self.brief.read_text()
+        self.brief.unlink()
+        self.board(*args, ok=False)
+        lock_path = next((self.state / "teams").glob(f"*.{ident}.launch"))
+        self.brief.write_text(saved)
+        with lock_path.open("rb") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            self.assertIn("lock is busy", self.board(*args, ok=False))
+            self.assertEqual(self.board("show", ident)["status"], "starting")
+            reserved = self.state / "tasks" / self.board("show", ident)["task_id"]
+            reserved.mkdir(parents=True)
+            self.assertEqual(self.board("show", ident)["status"], "invalid-result")
+            self.assertIn("lock is busy", self.board(*args, ok=False))
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            existing = self.task()
+            self.assertIn("active launch", self.board("bind", ident, existing["id"], ok=False))
+            reserved.rmdir()
+        self.assertEqual(self.board(*args)["status"], "awaiting-review")
+
+    def test_owner_escalation_is_explicit_and_recovers_an_already_submitted_question(self):
+        first = self.add("Prerequisite")
+        blocked = self.add("Blocked change", "--depends-on", first)
+        self.env["FLEETWRIGHT_ASK_TEST"] = "1"
+        result = self.board("escalate", blocked, "--question", "Can the prerequisite be dropped?", ok=False)
+        self.assertIn("--notify", result)
+        self.assertEqual(json.loads(self.cli("agent-ask", "list", "--json").stdout), [])
+        self.assertIn("blocked, failed, or unresolved",
+                      self.board("escalate", first, "--question", "Check this", "--notify", ok=False))
+        command = ("escalate", blocked, "--question", "Can the prerequisite be dropped?", "--notify")
+        escalated = self.board(*command)
+        question_id = escalated["escalations"][0]["ask_id"]
+        record = json.loads(self.cli("agent-ask", "show", question_id, "--json").stdout)
+        self.assertIn(blocked, record["question"])
+        self.assertNotIn("token", record)
+        self.assertEqual(self.board(*command), escalated)
+
+        path = next((self.state / "teams").glob("*.json"))
+        raw = json.loads(path.read_text())
+        raw["items"][1]["escalations"][0]["ask_id"] = None
+        path.write_text(json.dumps(raw))
+        self.assertEqual(self.board(*command), escalated)
+        self.assertEqual(len(json.loads(self.cli("agent-ask", "list", "--json").stdout)), 1)
+
+    def test_explicit_notification_on_blocked_start_is_generic_and_idempotent(self):
+        first = self.add("Prerequisite")
+        blocked = self.add("Blocked change", "--depends-on", first)
+        self.env["FLEETWRIGHT_ASK_TEST"] = "1"
+        command = ("start", blocked, "--eligible", "codex", "--brief", str(self.brief))
+        self.assertIn("reviewed dependencies", self.board(*command, ok=False))
+        self.assertEqual(json.loads(self.cli("agent-ask", "list", "--json").stdout), [])
+        for _ in range(2):
+            self.assertIn("reviewed dependencies", self.board(*command, "--notify-on-failure", ok=False))
+        asks = json.loads(self.cli("agent-ask", "list", "--json").stdout)
+        self.assertEqual(len(asks), 1)
+        self.assertIn("needs a decision", asks[0]["question"])
+        self.assertEqual(self.board("show", blocked)["escalations"][0]["ask_id"], asks[0]["id"])
 
     def test_discarded_no_change_task_cannot_be_approved_as_merged(self):
         ident = self.add("Implement change")

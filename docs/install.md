@@ -78,7 +78,8 @@ cannot run. There is no sudo step.
 If you use neither scheduler, you can invoke `agent-ledger import` and
 `fleet-search index` directly. Smoke and model-backed jobs are not scheduled.
 
-The offline suite exercises install and uninstall and uses fixture scheduler
-commands. It checks generated launchd plists and the activation sequence.
-Launching those jobs in a signed-in macOS desktop session requires a
-separate live check.
+The offline suite exercises install and uninstall, including generated
+launchd plists and their activation sequence. We also verified both jobs in
+a signed-in macOS arm64 session, both systemd user timers in Debian Live, and
+the manual scheduling fallback in Alpine Live. The checks used disposable
+profiles, with the console captures linked from the README.

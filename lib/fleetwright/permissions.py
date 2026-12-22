@@ -15,7 +15,7 @@ class Preset:
         return self.flags if self.task_flags is None else self.task_flags
 
 
-MODES = ("native", "confirm", "plan", "workspace")
+MODES = ("native", "confirm", "plan", "workspace", "isolated")
 NATIVE_TASK_FLAGS = {
     "codex": ("-s", "workspace-write"),
     "claude": ("--permission-mode", "acceptEdits"),
@@ -75,6 +75,12 @@ PRESETS = {
 
 
 def resolve(agent, mode, *, task):
+    if mode == "isolated":
+        if agent not in NATIVE_TASK_FLAGS:
+            raise ValueError(f"{agent} has no isolated task adapter")
+        if not task:
+            raise ValueError("isolated execution requires a delegated task")
+        return Preset((), "Unattended worker in a pinned rootless Podman image with networking disabled")
     if mode == "native":
         if agent == "opencode":
             if task:
@@ -99,7 +105,10 @@ def describe(agent, mode, *, task, as_json):
                 raise
             continue
         flags = preset.for_task() if task else preset.flags
-        rows.append({"name": name, "startup": preset.startup, "flags": list(flags)})
+        row = {"name": name, "startup": preset.startup, "flags": list(flags)}
+        if name == "isolated":
+            row["requires"] = ["local rootless Podman on Linux", f"isolated_executor.{agent}"]
+        rows.append(row)
     target = "task" if task else "session"
     if as_json:
         print(json.dumps({"agent": agent, "target": target, "permissions": rows}))

@@ -11,7 +11,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from . import agents
+from . import agents, routing
 from .config import config_path, read_settings, settings
 from .files import atomic_write
 
@@ -166,16 +166,19 @@ def installed(agent):
 def role_status(selected, source, project, worker=None):
     task_agent = delegated_agent(selected, worker)
     permissions, origin = task_permission(task_agent, project) if task_agent in PEERS else (None, None)
+    routes = routing.effective(project)
     return {
         "lead": selected,
         "source": source,
         "task_agent": task_agent if task_agent in PEERS else None,
-        "task_profile": task_setting("task_profiles", task_agent) if task_agent in PEERS else None,
+        "task_profile": (routes["settings"]["profiles"].get(task_agent) or task_setting("task_profiles", task_agent))
+        if task_agent in PEERS else None,
         "task_permissions": permissions,
         "task_permission_source": origin,
         "task_permission_project": str(project) if project is not None else None,
         "choices": [{"agent": agent, "installed": installed(agent)} for agent in LAUNCHERS],
         "reviewers": [agent for agent in PEERS if selected is not None and agent != selected and installed(agent)],
+        "routing": routes,
     }
 
 
@@ -193,10 +196,13 @@ def render(data, structured):
         print("Independent reviewer candidates: " + (", ".join(data["reviewers"]) or "none installed"))
 
 
-def reviewer(author, eligible):
+def reviewer(author, eligible, preferences=()):
     candidates = [agent for agent in PEERS if agent != author and agent in eligible and installed(agent)]
     if not candidates:
         raise ValueError(f"no installed, eligible reviewer independent of {author}")
+    for candidate in preferences:
+        if candidate in candidates:
+            return candidate
     budget = shutil.which("agent-budget")
     if budget:
         try:
@@ -277,14 +283,23 @@ def job_args(args, forwarded):
         selected = delegated_agent(current, args.worker)
         if selected is None:
             raise ValueError("choose an eligible --worker for delegation from OpenCode")
+        project = task_project(forwarded)
+        routes = routing.effective(project)["settings"]
+        reserves = routes.get("reserves", ())
+        if args.worker is None and (selected in args.eligible or args.expect_worker in reserves) and not installed(selected):
+            selected = next((worker for worker in reserves if worker in args.eligible and installed(worker)), selected)
+        if args.expect_worker is not None and selected != args.expect_worker:
+            raise ValueError(f"resolved worker changed from {args.expect_worker} to {selected}; confirm the destination again")
         if selected not in args.eligible or not installed(selected):
             raise ValueError(f"{selected} must be an installed, eligible task agent")
         tool, flag, initial = "agent-task", "--agent", ["start"]
-        if selected_profile := task_setting("task_profiles", selected):
+        if selected_profile := routes["profiles"].get(selected) or task_setting("task_profiles", selected):
             initial.extend(("--profile", selected_profile))
+        if "timeout" in routes:
+            initial.extend(("--timeout", str(routes["timeout"])))
         permission_mode = args.permissions
         if permission_mode is None:
-            permission_mode = task_permission(selected, task_project(forwarded))[0]
+            permission_mode = task_permission(selected, project)[0]
         if permission_mode is not None and not permission_mode.strip():
             raise ValueError("the task permission preset must be nonempty")
     else:
@@ -293,7 +308,8 @@ def job_args(args, forwarded):
             if args.author_family is None:
                 raise ValueError("identify the OpenCode author's actual model family with --author-family")
             author = args.author_family
-        selected = reviewer(author, args.eligible)
+        project = task_project(forwarded) or project_root(Path.cwd())
+        selected = reviewer(author, args.eligible, routing.effective(project)["settings"].get("reviewers", ()))
         tool, flag, initial = "agent-review", "--reviewer", []
 
     delimiter = forwarded.index("--") if "--" in forwarded else len(forwarded)
@@ -363,6 +379,16 @@ def main(argv=None):
     setting.add_argument("--mode")
     setting.add_argument("--reset", action="store_true")
     commands.add_parser("tui", help="open the Fleetwright console")
+    routes = commands.add_parser("routing", help="inspect and edit machine/project worker routing")
+    routes.add_argument("--project", help="select a canonical project override")
+    routes.add_argument("--profile", action="append", metavar="WORKER=PROFILE")
+    routes.add_argument("--reserve", dest="reserves", choices=PEERS, action="append")
+    routes.add_argument("--reviewer", dest="reviewers", choices=PEERS, action="append")
+    routes.add_argument("--timeout", type=int, help="default task wall-clock limit in seconds")
+    routes.add_argument("--clear", choices=sorted(routing.FIELDS), action="append")
+    routes.add_argument("--reset", action="store_true", help="remove all overrides in the selected scope")
+    routes.add_argument("--dry-run", action="store_true", help="preview the stored override without writing it")
+    routes.add_argument("--json", action="store_true")
     for name in ("task", "review"):
         command = commands.add_parser(name, help=f"route a Fleetwright {name} through the active roles", allow_abbrev=False)
         command.add_argument("--eligible", action="append", required=True, choices=PEERS,
@@ -375,6 +401,7 @@ def main(argv=None):
         else:
             command.add_argument("--permissions", help="override the default task permission preset")
             command.add_argument("--expect-lead", choices=LAUNCHERS)
+            command.add_argument("--expect-worker", choices=PEERS, help="fail if routing selects a different recipient")
             command.add_argument("--worker", choices=PEERS, help="explicit delegated worker for an OpenCode lead")
 
     argv = sys.argv[1:] if argv is None else argv
@@ -410,6 +437,15 @@ def main(argv=None):
         if forwarded:
             parser.error("task-permission accepts role options only")
         edit_task_permission(args)
+    elif args.command == "routing":
+        if forwarded:
+            parser.error("routing accepts role options only")
+        if args.reset and any(value is not None for value in (args.profile, args.reserves, args.reviewers,
+                                                             args.timeout, args.clear)):
+            parser.error("--reset cannot be combined with routing edits")
+        project = project_root(args.project) if args.project is not None else None
+        data = routing.update(project, args)
+        print(json.dumps(data, ensure_ascii=False, indent=None if args.json else 2))
     elif args.command == "tui":
         if forwarded:
             parser.error("tui accepts role options only")

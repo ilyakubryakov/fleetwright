@@ -208,8 +208,8 @@ class StateAndDocs(TemporaryHome):
         self.assertIn('pattern=["agent-plan", ["approve", "run"]], decision="forbidden"', doc)
         self.assertFalse((ROOT / 'TODO.md').exists())
         installation = (ROOT / 'docs/install.md').read_text()
-        self.assertIn('checks generated launchd plists', installation)
-        self.assertIn('signed-in macOS desktop session requires a', installation)
+        self.assertIn('launchd plists and their activation sequence', installation)
+        self.assertIn('signed-in macOS arm64 session', installation)
 
     def test_readme_labels_original_measurements_as_setup_specific(self):
         setup = (ROOT / 'README.md').read_text().split('## Results from the original setup\n')[1].split('## Tools')[0]
@@ -868,6 +868,40 @@ class InstallAndGate(TemporaryHome):
 
 
 class LauncherAndBudget(TemporaryHome):
+    def test_project_routing_profile_timeout_and_explicit_reserve(self):
+        self.config.write_text('default_agent = "codex"\n[agents]\ncodex = "/missing-fixture"\nclaude = "/bin/sh"\n')
+        repo = self.root / 'routes'
+        repo.mkdir()
+        tool_dir = self.root / 'core' / 'bin'
+        tool_dir.mkdir(parents=True)
+        fake = tool_dir / 'agent-task'
+        fake.write_text(f'#!{sys.executable}\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n')
+        fake.chmod(0o700)
+        env = {**self.env, 'FLEETWRIGHT_DIR': str(tool_dir.parent)}
+        changed = self.cli('agent-console', 'routing', '--project', repo, '--reserve', 'claude',
+                           '--profile', 'claude=fixture-reviewer', '--timeout', '17', env=env)
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        denied = self.cli('agent-console', 'task', '--eligible', 'codex', '--', '--repo', repo, '--brief', 'fixture.md', env=env)
+        self.assertIn('installed, eligible task agent', denied.stderr)
+        routed = self.cli('agent-console', 'task', '--eligible', 'codex', '--eligible', 'claude', '--',
+                          '--repo', repo, '--brief', 'fixture.md', env=env)
+        self.assertEqual(routed.returncode, 0, routed.stderr)
+        args = json.loads(routed.stdout)
+        self.assertIn('fixture-reviewer', args)
+        self.assertEqual(args[args.index('--timeout') + 1], '17')
+        self.assertEqual(args[args.index('--agent') + 1], 'claude')
+        pinned = self.cli('agent-console', 'task', '--eligible', 'claude', '--expect-worker', 'claude', '--',
+                          '--repo', repo, '--brief', 'fixture.md', env=env)
+        self.assertEqual(pinned.returncode, 0, pinned.stderr)
+        self.config.write_text('default_agent = "codex"\n[agents]\ncodex = "/bin/sh"\nclaude = "/bin/sh"\n')
+        moved = self.cli('agent-console', 'task', '--eligible', 'claude', '--expect-worker', 'claude', '--',
+                         '--repo', repo, '--brief', 'fixture.md', env=env)
+        self.assertIn('resolved worker changed from claude to codex', moved.stderr)
+        self.cli('agent-console', 'routing', '--project', repo, '--reset', '--dry-run', env=env)
+        kept = json.loads(self.cli('agent-console', 'routing', '--project', repo, '--json', env=env).stdout)
+        self.assertEqual(kept['settings']['reserves'], ['claude'])
+        self.assertEqual(kept['sources']['profiles']['claude'], 'Project')
+
     def test_generic_console_uses_the_same_preference_as_agent(self):
         self.config.write_text('[agents]\ncodex = "/bin/sh"\nopencode = "/bin/sh"\n')
         self.assertIsNone(json.loads(self.cli('agent-console', 'show', '--json').stdout)['lead'])

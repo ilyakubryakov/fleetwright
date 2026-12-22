@@ -18,7 +18,14 @@ WIKI_LINK = re.compile(r'\[\[([^#|\]]+)(?:[#|][^\]]*)?\]\]')
 
 def header(path):
     with path.open(encoding='utf-8-sig', errors='replace') as stream:
-        text = stream.read(16384)
+        data = parse_header(stream.read(16384))
+    if search.sensitive('\n'.join(value for group in data.values() for value in group)):
+        return {}
+    return data
+
+
+def parse_header(text):
+    text = text[:16384].removeprefix('\ufeff')
     lines = text.splitlines()
     if not lines or lines[0].strip() != '---':
         return {}
@@ -35,9 +42,11 @@ def header(path):
                 values[field].append(value.strip('"\''))
         elif field in FIELDS and (match := ITEM.fullmatch(line)):
             values[field].append(match[1].strip('"\''))
-    if search.sensitive('\n'.join(value for group in values.values() for value in group)):
-        return {}
     return {key: items for key, items in values.items() if items}
+
+
+def has_decision_tag(data):
+    return any('type/decision' in re.findall(r'[\w/-]+', tag) for tag in data.get('tags', []))
 
 
 def decision(root, path, title, size, mtime_ns):
@@ -50,7 +59,7 @@ def decision(root, path, title, size, mtime_ns):
         data = header(path)
     except OSError:
         return None
-    if not any('type/decision' in re.findall(r'[\w/-]+', tag) for tag in data.get('tags', [])):
+    if not has_decision_tag(data):
         return None
     status = data.get('status', [''])[0].casefold()
     if status not in ACTIVE | HISTORICAL:
@@ -69,8 +78,12 @@ def decision(root, path, title, size, mtime_ns):
 def archive(at, *, history=False, scope=None, vault=None, index_dir=None):
     root = (vault or search.vault_path()).resolve()
     with closing(search.connect_readonly(state=index_dir, immutable=True)) as db:
-        indexed = db.execute("SELECT path,title,size,mtime_ns FROM files WHERE source='vault' AND status='ok' "
-                             "AND lower(path) GLOB '*.md'").fetchall()
+        return read_archive(db, root, at, history=history, scope=scope)
+
+
+def read_archive(db, root, at, *, history=False, scope=None):
+    indexed = db.execute("SELECT path,title,size,mtime_ns FROM files WHERE source='vault' AND status='ok' "
+                         "AND lower(path) GLOB '*.md'").fetchall()
     notes = [item for name, title, size, mtime_ns in indexed
              if (item := decision(root, Path(name), title, size, mtime_ns)) is not None]
     by_key = {item['key']: item for item in notes}

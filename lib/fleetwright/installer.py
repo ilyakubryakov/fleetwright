@@ -83,8 +83,8 @@ def job_path():
 
 
 def schedule():
-    env = {'FLEETWRIGHT_CONFIG': str(config_path()), 'PATH': job_path()}
-    for key in ('XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'):
+    env = {'HOME': str(HOME), 'FLEETWRIGHT_CONFIG': str(config_path()), 'PATH': job_path()}
+    for key in ('XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'AGY_HOME'):
         if os.environ.get(key):
             env[key] = str(path(os.environ[key]))
     if sys.platform == 'darwin':

@@ -19,17 +19,17 @@ TABS = ("Roles", "Permissions", "Sessions", "Tasks", "Reviews", "Owner", "Knowle
         "Team", "Tools")
 TAB_KEYS = "1234567890t"
 HINTS = (
-    "Enter set lead",
+    "Enter set lead  g project routing  G machine routing",
     "Enter open  n new  w worker  d/x project preset  D/X machine preset",
     "Enter attach",
     "Enter details  d diff  n new task  h handoff  m merge  x clean up",
     "Enter diff  v review",
     "Enter details  b answer  a approve  e run",
-    "/ search  a as of date  h history  o open source",
+    "/ search  a as of date  h history  b context pack  o open source",
     "Enter details",
     "l load  / filter  Enter save  n open  c connect  x reset",
-    "n card  s start  S retry  b bind  e request  v verdict  p note  m merge  x clean",
-    "n draft  a activate  x rollback  p report",
+    "n card  s/S start/retry  N start+notify  b bind  e review  v verdict  p note  m merge  x clean  l limits  ! ask owner",
+    "n draft  g/G build/retry  f check  v release  a activate  x rollback  p report",
 )
 ENTER = ("\n", "\r", curses.KEY_ENTER)
 PEERS = ("claude", "codex", "agy")
@@ -127,7 +127,7 @@ class Console:
         self.loaders = (self.roles, self.permissions, self.sessions, self.tasks, self.reviews,
                         self.owner, self.knowledge, self.system, self.opencode, self.team, self.tools)
         self.actions = (
-            {**dict.fromkeys(ENTER, self.set_lead)},
+            {**dict.fromkeys(ENTER, self.set_lead), "g": self.edit_routing, "G": self.edit_machine_routing},
             {**dict.fromkeys(ENTER, self.open_session), "n": self.new_session,
              "d": self.set_task_default, "x": self.reset_task_default,
              "D": self.set_machine_task_default, "X": self.reset_machine_task_default, "w": self.choose_permission_worker},
@@ -137,15 +137,17 @@ class Console:
             {**dict.fromkeys(ENTER, self.diff), "v": self.start_review},
             {**dict.fromkeys(ENTER, self.show_owner), "a": self.approve, "e": self.execute, "b": self.answer},
             {**dict.fromkeys(ENTER, self.show_result), "/": self.search, "o": self.open_source,
-             "a": self.open_archive, "h": self.toggle_history},
+             "a": self.open_archive, "h": self.toggle_history, "b": self.context_pack},
             {**dict.fromkeys(ENTER, self.show_system)},
             {**dict.fromkeys(ENTER, self.save_model), "l": self.load_models, "/": self.filter_models,
              "n": self.launch_model, "c": self.connect_provider, "x": self.reset_model},
             {**dict.fromkeys(ENTER, self.show_team), "n": self.add_team, "b": self.bind_team, "v": self.review_team,
              "p": self.note_team, "s": self.start_team, "S": self.retry_team, "e": self.request_team_review,
-             "m": self.merge_team, "x": self.cleanup_team},
+             "m": self.merge_team, "x": self.cleanup_team, "l": self.edit_team_limits, "!": self.escalate_team,
+             "N": self.start_team_with_notification},
             {**dict.fromkeys(ENTER, self.show_tool), "n": self.draft_tool, "a": self.activate_tool,
-             "x": self.rollback_tool, "p": self.tool_report},
+             "x": self.rollback_tool, "p": self.tool_report, "g": self.build_tool, "G": self.retry_tool,
+             "f": self.verify_tool, "v": self.release_tool},
         )
 
     def core(self, name, *args):
@@ -186,6 +188,7 @@ class Console:
         self.refresh()
 
     def roles(self):
+        routing = self.lead.get("routing", {}).get("settings", {})
         return [
             Row(f"{'Active' if choice['agent'] == self.chosen else 'Ready' if choice['installed'] else 'Missing':<8} {choice['agent']}",
                 [f"Development lead   {self.chosen or 'choose an agent'}",
@@ -193,6 +196,9 @@ class Console:
                  ("Delegation         Select an eligible worker per task" if self.chosen == "opencode"
                   else f"Task permissions   {self.lead.get('task_permissions') or 'native'}"),
                  f"Review candidates  {', '.join(self.lead.get('reviewers', [])) or 'none'}",
+                 f"Reserve workers    {', '.join(routing.get('reserves', [])) or 'none'}",
+                 f"Review priority    {', '.join(routing.get('reviewers', [])) or 'cached budget'}",
+                 f"Task time limit    {routing['timeout']} s" if "timeout" in routing else "Task time limit    adapter default",
                  f"Preference         {self.lead.get('source') or 'unavailable'}"],
                 choice)
             for choice in self.lead.get("choices", [])
@@ -216,7 +222,8 @@ class Console:
             if self.chosen != "opencode":
                 detail.extend((f"Task default  {default} ({origin})", f"Project       {self.lead.get('task_permission_project')}", ""))
             for label, mode in modes.items():
-                detail.extend((f"{label.capitalize()}  /  {mode['startup']}", " ".join(mode["flags"]) or "Adapter defaults", ""))
+                detail.extend((f"{label.capitalize()}  /  {mode['startup']}",
+                               " ".join(mode["flags"]) or "Adapter defaults", *mode.get("requires", []), ""))
             is_default = "task" in modes and name == default
             result.append(Row(f"{name:<12} {' / '.join(modes)}" + ("  [task default]" if is_default else ""),
                               detail, {"name": name, "agent": self.chosen, **modes}))
@@ -229,7 +236,7 @@ class Console:
                 result.append(Row(f"{name:<12} task / {self.permission_worker}" + ("  [task default]" if name == default else ""),
                                   [f"Worker        {self.permission_worker}", f"Task default  {default} ({state['task_permission_source']})",
                                    f"Project       {state['task_permission_project']}", "", mode["startup"],
-                                   " ".join(mode["flags"]) or "Adapter defaults"],
+                                   " ".join(mode["flags"]) or "Adapter defaults", *mode.get("requires", [])],
                                   {"name": name, "agent": self.permission_worker, "task": mode}))
         return result
 
@@ -317,6 +324,43 @@ class Console:
                      f"Replaced by    {', '.join(item['superseded_by']) or 'none'}"], item)
                 for item in data.get("results", [])]
 
+    def context_pack(self):
+        provider = self.prompt("Context destination (codex, claude, agy, local)")
+        if provider not in (*PEERS, "local"):
+            return
+        flags = ["--at", self.archive_date] if self.archive_date else []
+        query = [] if self.archive_date or not self.query else ["--", " " + self.query]
+        output = run_command([self.tool_path("fleet-search"), "context", "--provider", provider, *flags, *query], timeout=25)
+        self.document(f"Context for {provider}", output)
+
+    def edit_routing(self, *, project=True):
+        field = self.prompt("Routing setting (profile, reserve, reviewer, timeout, clear, reset)")
+        if not field:
+            return
+        labels = {"profile": "Worker model/profile (WORKER=PROFILE)", "reserve": "Ordered reserve workers (space separated)",
+                  "reviewer": "Ordered reviewers (space separated)", "timeout": "Default task limit in seconds",
+                  "clear": "Clear setting (profiles, reserves, reviewers, timeout)"}
+        if field == "reset":
+            flags = ["--reset"]
+        else:
+            if field not in labels:
+                raise ValueError("choose a listed routing setting")
+            value = self.prompt(labels[field])
+            if not value:
+                return
+            words = value.split() if field in {"reserve", "reviewer"} else [value]
+            flags = [f"--{field}={word}" for word in words]
+        scope = ["--project", str(Path.cwd())] if project else []
+        command = [*self.role_command, "routing", *scope, *flags]
+        self.document("Routing preview", run_command([*command, "--dry-run"]))
+        if self.confirm(f"Apply {'project' if project else 'machine'} routing change?"):
+            run_command(command)
+            self.status = "Routing saved"
+            self.refresh()
+
+    def edit_machine_routing(self):
+        self.edit_routing(project=False)
+
     def system(self):
         return [
             Row("Installation", ["Resolved config and installed command paths."], {"tool": "home", "args": ["--doctor"]}),
@@ -390,6 +434,24 @@ class Console:
             data = run_command(self.team_command("show", item["id"], "--json"))
             self.document(f"Team card {item['id']}", json.dumps(json.loads(data), ensure_ascii=False, indent=2))
 
+    def edit_team_limits(self):
+        self.document("Team limits and usage", run_command(self.team_command("limits", "--json")))
+        limit = self.prompt("Limit to edit (parallel, starts, worker-seconds)")
+        if limit not in {"parallel", "starts", "worker-seconds"}:
+            return
+        amount = self.prompt("Limit value (0 clears)")
+        if amount is not None:
+            self.document("Updated team limits", run_command(self.team_command("limits", f"--{limit}={amount}", "--json")))
+            self.refresh()
+
+    def escalate_team(self):
+        if not self.row:
+            return
+        item = self.row.value
+        question = self.prompt(f"Owner question for {item['id']}")
+        if question and self.confirm("Send this question through the configured owner channel?"):
+            self.foreground(self.team_command("escalate", item["id"], f"--question={question}", "--notify"))
+
     def team_update(self, *args):
         data = json_command(self.team_command(*args, "--json"), dict)
         self.status = f"Card {data['id']}  {data['status']}"
@@ -414,20 +476,26 @@ class Console:
         if self.row and (task := self.prompt("Link existing delegated task ID")):
             self.team_update("bind", self.row.value["id"], task)
 
-    def start_team(self, *, retry=False):
+    def start_team(self, *, retry=False, notify=False):
         if not self.row:
             return
         item = self.row.value
         brief = self.prompt("Team task brief file")
-        mode = task_permission(item["worker"], project_root(item["repo"]))[0] or "native"
-        if not brief or not self.confirm(f"Send the brief and checkout to {item['worker']} with {mode} permissions?"):
+        prompt = f"Authorize {item['worker']} using the permission policy of {item['branch']}?"
+        if notify:
+            prompt = f"Authorize {item['worker']} and notify the configured owner channel on failure?"
+        if not brief or not self.confirm(prompt):
             return
         self.foreground(self.team_command("start", item["id"], "--eligible", item["worker"],
-                                          f"--brief={Path(brief).expanduser()}", "--permissions", mode,
+                                          f"--brief={Path(brief).expanduser()}",
+                                          *(["--notify-on-failure"] if notify else []),
                                           *(["--retry"] if retry else [])))
 
     def retry_team(self):
         self.start_team(retry=True)
+
+    def start_team_with_notification(self):
+        self.start_team(notify=True)
 
     def request_team_review(self):
         if not self.row:
@@ -510,6 +578,39 @@ class Console:
             commit = self.prompt(f"Reviewed commit for {tool}")
             if commit and self.confirm(f"Select {tool} from reviewed commit {commit[:12]} for this project?"):
                 self.status = run_command(self.core("agent-tool", "activate", tool, "--commit", commit)).strip()
+                self.refresh()
+
+    def build_tool(self, *, retry=False):
+        if not self.row or self.row.value["kind"] not in ("skill", "cli"):
+            return
+        tool = self.row.value["id"]
+        worker = self.prompt("Tool worker (claude, codex, agy)")
+        if worker not in PEERS:
+            return
+        reviewer = self.prompt("Independent reviewer (claude, codex, agy)")
+        if reviewer not in PEERS or reviewer == worker:
+            return
+        permissions = task_permission(worker, project_root(Path.cwd()))[0] or "native"
+        if self.confirm(f"Authorize {worker} to build {tool} from the committed draft with {permissions} permissions?"):
+            self.foreground(self.core("agent-tool", "build", tool, "--worker", worker, "--eligible", worker,
+                                      "--reviewer", reviewer, "--permissions", permissions, *(["--retry"] if retry else [])))
+
+    def retry_tool(self):
+        self.build_tool(retry=True)
+
+    def verify_tool(self):
+        if self.row and self.row.value["kind"] in ("skill", "cli"):
+            tool = self.row.value["id"]
+            commit = self.prompt(f"Exact commit to check for {tool}", self.row.value.get("commit") or "")
+            if commit:
+                self.foreground(self.core("agent-tool", "check", tool, "--commit", commit))
+
+    def release_tool(self):
+        if self.row and self.row.value["kind"] in ("skill", "cli"):
+            tool = self.row.value["id"]
+            card = self.prompt(f"Reviewed and merged team card for {tool}")
+            if card and self.confirm(f"Select {tool} from the verified result of {card}?"):
+                self.status = run_command(self.core("agent-tool", "release", tool, "--card", card)).strip()
                 self.refresh()
 
     def rollback_tool(self):
@@ -616,11 +717,19 @@ class Console:
         effective = self.read_role("--project", str(Path(repo).expanduser()), *worker)
         if effective["lead"] != lead:
             raise ValueError("the development lead changed; refresh the current selection")
-        mode = effective.get("task_permissions") or "native"
-        if not self.confirm(f"Send brief and checkout to {agent} with {mode} permissions?"):
+        installed_agents = {item["agent"] for item in effective["choices"] if item["installed"]}
+        if lead in PEERS and agent not in installed_agents:
+            reserves = effective.get("routing", {}).get("settings", {}).get("reserves", [])
+            agent = next((candidate for candidate in reserves if candidate in installed_agents), None)
+            if agent is None:
+                raise ValueError("the lead is unavailable and there is no installed reserve for this project")
+        mode = task_permission(agent, project_root(repo))[0] or "native"
+        prompt = (f"Run {agent} on the brief and checkout with isolated permissions?" if mode == "isolated"
+                  else f"Send brief and checkout to {agent} with {mode} permissions?")
+        if not self.confirm(prompt):
             return
         self.foreground([*self.role_command, "task", "--eligible", agent, "--expect-lead", lead, *worker,
-                         "--permissions", mode, "--",
+                         "--expect-worker", agent, "--permissions", mode, "--",
                          f"--repo={Path(repo).expanduser()}", f"--brief={Path(brief).expanduser()}",
                          *([f"--title={title}"] if title else [])])
 

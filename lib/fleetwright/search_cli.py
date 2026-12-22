@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import date
 from pathlib import Path
 
+from . import context_pack
 from . import search as ss
 from .decisions import archive
 from .files import write_json
@@ -112,6 +113,17 @@ def main(argv=None):
     decisions.add_argument('--vault', type=Path, help='vault root when reading a companion search index')
     decisions.add_argument('--index-dir', type=Path, help='read index.sqlite from another local index directory')
     decisions.add_argument('--json', action='store_true')
+    sub.add_parser('context', help='assemble provider-admitted excerpts from a local index')
+    context = argparse.ArgumentParser(prog=f'{parser.prog} context', description='Assemble source-linked context.')
+    context.add_argument('text', nargs='*', help='search terms, or omit to browse effective decisions')
+    context.add_argument('--provider', choices=context_pack.DESTINATIONS, required=True)
+    context.add_argument('--at', type=date.fromisoformat, default=date.today(), metavar='YYYY-MM-DD')
+    context.add_argument('--scope', help='select decisions in this scope')
+    context.add_argument('--source', help='comma-separated source names')
+    context.add_argument('--index-dir', type=Path, help='read a companion index under the current source configuration')
+    context.add_argument('-n', type=int, default=8, help='maximum excerpt count')
+    context.add_argument('--max-bytes', type=int, default=context_pack.DEFAULT_BYTES, help='maximum UTF-8 output size')
+    context.add_argument('--json', action='store_true')
     op = sub.add_parser('open', help='open a result from the last saved query')
     op.add_argument('number', type=int)
     rofi_parser = sub.add_parser('rofi', help='use local search as a rofi script mode')
@@ -119,6 +131,9 @@ def main(argv=None):
     if argv[:1] == ['query']:
         args = query.parse_intermixed_args(argv[1:])
         args.command = 'query'
+    elif argv[:1] == ['context']:
+        args = context.parse_intermixed_args(argv[1:])
+        args.command = 'context'
     elif argv[:1] == ['rofi'] and os.environ.get('ROFI_RETV') in ('1', '2'):
         # Rofi sends raw input as one positional argument, which may start with a dash.
         return rofi(argv[1] if len(argv) > 1 else '')
@@ -161,6 +176,12 @@ def main(argv=None):
                 heading = f" > {item['heading']}" if item['heading'] else ''
                 print(f"{item['rank']:>2}. {where}:{item['line']}{heading}  [{item['score']:.2f}]")
                 print(f"    {item['snippet']}")
+    elif args.command == 'context':
+        sources = set(args.source.split(',')) if args.source is not None else None
+        pack = context_pack.build(' '.join(args.text), args.provider, args.at.isoformat(), scope=args.scope,
+                                  sources=sources, limit=args.n, max_bytes=args.max_bytes, structured=args.json,
+                                  index_dir=args.index_dir)
+        print(context_pack.render(pack, structured=args.json), end='')
     elif args.command == 'decisions':
         at = args.at.isoformat()
         results = archive(at, history=args.history, scope=args.scope, vault=args.vault, index_dir=args.index_dir)

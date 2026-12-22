@@ -5,6 +5,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 try:
+    if sys.argv[1:2] == ['context']:
+        from fleetwright.config import prepare_owner_cli
+        prepare_owner_cli('context')
     from fleetwright.files import initialize_cli
     initialize_cli()
     from fleetwright.search_cli import main
