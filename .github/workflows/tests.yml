@@ -21,3 +21,21 @@ jobs:
         with:
           python-version: '3.11'
       - run: python3 -m unittest discover tests
+      - name: Exercise the user install entry point
+        shell: bash
+        run: |
+          smoke_home=$(mktemp -d)
+          trap 'rm -rf "$smoke_home"' EXIT
+          export HOME="$smoke_home"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_STATE_HOME="$HOME/.local/state"
+          export FLEETWRIGHT_CONFIG="$XDG_CONFIG_HOME/fleetwright/config.toml"
+          prefix="$HOME/local tools"
+          ./install.sh --doctor --prefix "$prefix"
+          ./install.sh --dry-run --no-schedule --prefix "$prefix"
+          test ! -e "$prefix"
+          ./install.sh --no-schedule --prefix "$prefix"
+          "$prefix/bin/agent" --list
+          ./install.sh --uninstall --prefix "$prefix"
+          test ! -L "$prefix/bin/agent"
+          test -f "$FLEETWRIGHT_CONFIG"

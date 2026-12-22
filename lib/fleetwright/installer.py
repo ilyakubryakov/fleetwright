@@ -6,13 +6,18 @@ import plistlib
 import re
 import shlex
 import shutil
-import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 
 if sys.version_info < (3, 11):
-    sys.exit('Missing: Python 3.11+.')
+    sys.exit(f'Python 3.11+ is required. Put a newer python3 before {sys.executable} on PATH.')
+
+try:
+    import sqlite3
+except ImportError:
+    sqlite3 = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fleetwright.config import DEFAULT_AGENTS, agents, config_path, path, settings, state_dir
@@ -25,8 +30,10 @@ HOME = Path.home()
 
 
 def ft_available():
+    if sqlite3 is None:
+        return False
     try:
-        with sqlite3.connect(':memory:') as conn:
+        with closing(sqlite3.connect(':memory:')) as conn:
             conn.execute('CREATE VIRTUAL TABLE check_fts USING fts5(body)')
     except sqlite3.Error:
         return False
@@ -123,18 +130,55 @@ def tool_targets(prefix, options, *, uninstall):
     return targets
 
 
+def scheduler_name():
+    return {'linux': 'systemctl', 'darwin': 'launchctl'}.get(sys.platform)
+
+
+def scheduler_available():
+    return bool((command := scheduler_name()) and shutil.which(command))
+
+
+def check_parents(file):
+    for parent in file.parents:
+        if (parent.exists() or parent.is_symlink()) and not parent.is_dir():
+            raise ValueError(f'not a directory: {parent}')
+
+
+def doctor(args):
+    supported = sys.platform in ('linux', 'darwin')
+    print(f'Platform: {sys.platform}' + ('' if supported else ' (unsupported)'))
+    print(f'Python: {sys.version.split()[0]} ({sys.executable})')
+    fts = ft_available()
+    print(f'SQLite FTS5: {sqlite3.sqlite_version}' if fts else 'SQLite FTS5: missing')
+    print(f'Configuration: {config_path()}')
+    print(f'Executables: {args.prefix / "bin"}')
+    print(f'User scheduler: {scheduler_name()}' if scheduler_available() else 'User scheduler: unavailable; run jobs manually')
+    try:
+        configured_agents = agents()
+    except (AttributeError, TypeError):
+        raise ValueError('agents configuration must map agent IDs to executable names') from None
+    for name in ('git', 'tmux', *DEFAULT_AGENTS, 'pdftotext'):
+        command = configured_agents.get(name, name) if name in DEFAULT_AGENTS else name
+        print(f'{name}: {shutil.which(command) or "not on PATH"}')
+    return 0 if supported and fts else 1
+
+
 def manage(args):
     options = settings().get('install', {})
     if not isinstance(options, dict) or not isinstance(options.get('schedule', True), bool):
         raise ValueError('install configuration must be a table with a boolean schedule option')
-    enable_jobs = not args.uninstall and options.get('schedule', True)
+    schedule_requested = not (args.uninstall or args.no_schedule) and options.get('schedule', True)
+    enable_jobs = schedule_requested and scheduler_available()
     targets = tool_targets(args.prefix, options, uninstall=args.uninstall)
-    jobs = list(schedule())
+    jobs = list(schedule()) if enable_jobs or not schedule_requested else []
+    if schedule_requested and not enable_jobs:
+        print('User scheduler unavailable. Run agent-ledger import and fleet-search index manually.', file=sys.stderr)
     if enable_jobs:
         for _, _, links in jobs:
             targets.update(links)
     if not args.uninstall:
         for link, target in list(targets.items()):
+            check_parents(link)
             if (link.exists() or link.is_symlink()) and not linked_to(link, target):
                 if link == args.prefix / 'bin/agent':
                     print(f'Skipping {link}: already exists. Use --prefix to install the Fleetwright launcher elsewhere.',
@@ -145,8 +189,14 @@ def manage(args):
         if enable_jobs:
             for label, files, _ in jobs:
                 for file in files:
+                    check_parents(file)
                     if (file.exists() or file.is_symlink()) and not file_owned(file, label):
                         raise ValueError(f'not replacing existing {file}')
+            if sys.platform == 'darwin':
+                check_parents(state_dir() / 'logs' / 'fleetwright.log')
+        check_parents(config_path())
+    if not (args.dry_run or args.uninstall):
+        initialize_cli()
     changed_jobs, removed_units = set(), []
     for label, files, links in jobs:
         if not enable_jobs:
@@ -245,21 +295,29 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prefix', type=path, default=HOME / '.local', help='install entry points under PREFIX/bin')
-    parser.add_argument('--uninstall', action='store_true', help='remove links and jobs, keep config and state')
-    parser.add_argument('--dry-run', action='store_true')
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument('--uninstall', action='store_true', help='remove links and jobs, keep config and state')
+    action.add_argument('--doctor', action='store_true', help='check dependencies and resolved paths without changes')
+    parser.add_argument('--no-schedule', action='store_true', help='install tools without Fleetwright scheduled jobs')
+    parser.add_argument('--dry-run', action='store_true', help='show changes without applying them')
     args = parser.parse_args()
+    if args.doctor:
+        try:
+            return doctor(args)
+        except (OSError, ValueError) as error:
+            sys.exit(f'install.sh: {error}')
+    if sys.platform not in ('linux', 'darwin'):
+        sys.exit('Fleetwright installation supports Linux and macOS.')
     if not args.uninstall:
         if not ft_available():
             sys.exit('Missing: Python sqlite3 with FTS5 support.')
         if not shutil.which('tmux'):
             print('Missing: tmux (required by the agent launcher).', file=sys.stderr)
+        if not shutil.which('git'):
+            print('Missing: git (required by task and review workflows).', file=sys.stderr)
         if not shutil.which('ollama'):
             print('Optional: ollama not found. Keyword search and configured HTTP clients still work.', file=sys.stderr)
-        if sys.platform not in ('linux', 'darwin'):
-            print('No automatic scheduling for this platform.', file=sys.stderr)
     try:
-        if not args.dry_run:
-            initialize_cli()
         manage(args)
     except (OSError, ValueError) as error:
         sys.exit(f'install.sh: {error}')
@@ -270,4 +328,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
