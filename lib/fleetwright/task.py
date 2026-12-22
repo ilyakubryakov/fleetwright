@@ -450,19 +450,35 @@ def manage(args):
                 raise ValueError("cannot discard a running task")
             if record["status"] == "discarded":
                 return 0
+            if args.merged_only and record["status"] != "merged":
+                raise ValueError("only a merged task can be cleaned up")
             ref = "refs/heads/" + record["task_branch"]
             branch = git(repo, "rev-parse", "--verify", ref, check=False)
             if branch.returncode == 0 and os.fsdecode(branch.stdout).strip() != (record["commit"] or record["base"]):
                 raise ValueError("task branch changed; inspect it before removing it manually")
+            if args.merged_only:
+                if git(repo, "merge-base", "--is-ancestor", record["commit"],
+                       "refs/heads/" + record["branch"], check=False).returncode:
+                    raise ValueError("task result is no longer in the target branch")
+                if any(path.resolve() != worktree.resolve() and name == ref for path, name in worktrees(repo)):
+                    raise ValueError("the task branch is checked out in another worktree")
             if worktree.is_dir():
-                record["ignored_outputs"] = [item["path"] for item in changed(worktree, "--ignored=matching")
-                                             if item["status"] == "!!"]
-                save(root, record)
-                if record["ignored_outputs"]:
-                    print("Ignored outputs being removed: " + json.dumps(record["ignored_outputs"]), flush=True)
-                git(repo, "worktree", "remove", "--force", str(worktree))
+                if args.merged_only:
+                    if changed(worktree, "--ignored"):
+                        raise ValueError("the task worktree has local or ignored files")
+                    git(repo, "worktree", "remove", str(worktree))
+                else:
+                    record["ignored_outputs"] = [item["path"] for item in changed(worktree, "--ignored=matching")
+                                                 if item["status"] == "!!"]
+                    save(root, record)
+                    if record["ignored_outputs"]:
+                        print("Ignored outputs being removed: " + json.dumps(record["ignored_outputs"]), flush=True)
+                    git(repo, "worktree", "remove", "--force", str(worktree))
             if branch.returncode == 0:
-                git(repo, "branch", "-D", "--", record["task_branch"])
+                if args.merged_only:
+                    git(repo, "update-ref", "-d", ref, record["commit"])
+                else:
+                    git(repo, "branch", "-D", "--", record["task_branch"])
             record["status"] = "discarded"
         save(root, record)
     print(f"Task {args.id} {record['status']}.")
@@ -495,6 +511,8 @@ def main():
             child.add_argument("--no-ff", action="store_true")
         if name == "discard":
             child.add_argument("--yes", action="store_true")
+            child.add_argument("--merged-only", action="store_true",
+                               help="remove only a clean worktree whose recorded result is in the target branch")
     args = parser.parse_args()
     action = {"start": start, "list": list_tasks}.get(args.command, manage)
     try:

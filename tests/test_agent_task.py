@@ -152,6 +152,31 @@ class TaskTest(unittest.TestCase):
                                 "--model", "example-model"])
         self.assertEqual((self.state / "tasks" / record["id"] / "final.md").read_text(), "The final message.\n")
 
+    def test_merged_only_cleanup_checks_ancestry_and_preserves_local_files(self):
+        record = self.task_record(self.launch())
+        ident = record["id"]
+        worktree = Path(record["worktree"])
+        args = ("discard", ident, "--yes", "--merged-only")
+        self.assertIn("only a merged task", self.task(*args, ok=False).stderr)
+        self.task("merge", ident)
+        (worktree / "local.txt").touch()
+        self.assertIn("local or ignored files", self.task(*args, ok=False).stderr)
+        self.assertTrue((worktree / "local.txt").exists())
+        (worktree / "local.txt").unlink()
+        (Path(self.git("rev-parse", "--absolute-git-dir").strip()) / "info/exclude").write_text("ignored.txt\n")
+        (worktree / "ignored.txt").touch()
+        self.assertIn("local or ignored files", self.task(*args, ok=False).stderr)
+        self.assertTrue((worktree / "ignored.txt").exists())
+        (worktree / "ignored.txt").unlink()
+        self.git("reset", "--hard", record["base"])
+        self.assertIn("no longer in the target branch", self.task(*args, ok=False).stderr)
+        self.assertTrue(worktree.is_dir())
+        self.git("reset", "--hard", record["commit"])
+        self.task(*args)
+        self.task(*args)
+        self.assertFalse(worktree.exists())
+        self.assertNotIn(record["task_branch"], self.git("branch", "--list"))
+
     def test_permission_preview_lists_supported_launches_without_creating_state(self):
         state = self.task("permissions", "--agent", "claude", "--json")
         rows = json.loads(state.stdout)["permissions"]
