@@ -192,6 +192,7 @@ def run(agent, argv, brief, worktree, root, timeout, signals, record, *, env=Non
             source.seek(0)
         bounded = agent == "isolated"
         stdout, stderr = (subprocess.PIPE, subprocess.PIPE) if bounded else (out, err)
+        limits = isolation.scratch_limits(*scratch) if scratch else None
         with subprocess.Popen(argv, cwd=worktree, env=env, stdin=source, stdout=stdout, stderr=stderr,
                               start_new_session=True, close_fds=True) as process:
             signals.child = process
@@ -200,7 +201,7 @@ def run(agent, argv, brief, worktree, root, timeout, signals, record, *, env=Non
                 record.update(child_pid=process.pid, child_identity=process_identity(process.pid))
                 save(root, record)
                 if bounded:
-                    return isolation.wait_bounded(process, out, err, timeout, scratch=scratch)
+                    return isolation.wait_bounded(process, out, err, timeout, scratch=scratch, limits=limits)
                 return process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 return 124

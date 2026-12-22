@@ -347,10 +347,11 @@ and changes to Git attributes or submodule configuration. Host Git filters
 are disabled during the import. Review and merge the resulting commit with
 the existing task commands. The preset accepts just one worktree and rejects
 `--add-dir`. Workspace transfer is capped at 256 MiB and logs at 32 MiB each.
-The runner checks both writable mounts during execution and stops workers that
-exceed 256 MiB combined, 50,000 entries or 64 levels of directories. Scratch
-uses local storage. Use a quota-backed filesystem or a dedicated VM with a
-bounded disk to enforce an aggregate limit between checks.
+The runner checks both writable mounts during execution. It caps directory
+depth at 64 and sets limits for bytes and entries before launch, reserving
+space for outputs if the initial checkout approaches 256 MiB on disk or
+50,000 entries. Scratch uses local storage. Use a quota-backed filesystem or
+a dedicated VM with a bounded disk to enforce an aggregate limit between checks.
 
 When set, `read_paths` projects the listed files or directory trees into the
 initial worker checkout. `write_paths` limits the added, changed or deleted

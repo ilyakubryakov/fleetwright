@@ -152,11 +152,15 @@ class ExecutorTest(unittest.TestCase):
         (outside / "unrelated").touch()
         (source / "link").symlink_to(outside, target_is_directory=True)
         (output / "first").touch()
-        with patch.object(isolation, "MAX_ENTRIES", 2):
-            isolation.check_scratch(source, output)
-            (output / "second").touch()
-            with self.assertRaisesRegex(ValueError, "scratch exceeds"):
-                isolation.check_scratch(source, output)
+        isolation.scratch_usage(source, output, limits=(2, isolation.MAX_RESULT))
+        (output / "second").touch()
+        with self.assertRaisesRegex(ValueError, "scratch exceeds"):
+            isolation.scratch_usage(source, output, limits=(2, isolation.MAX_RESULT))
+        with patch.object(isolation, "MAX_ENTRIES", 2), patch.object(isolation, "MAX_RESULT", 1):
+            limits = isolation.scratch_limits(source, output)
+            self.assertEqual(limits[0], 1027)
+            self.assertGreater(limits[1], 16 * 1024 * 1024)
+            isolation.scratch_usage(source, output, limits=limits)
 
     def test_cleanup_removes_private_worker_directories_without_following_links(self):
         source = self.root / isolation.SCRATCH_DIRS[0]

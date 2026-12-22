@@ -144,13 +144,14 @@ def run_fixture(executor, files, sample):
         try:
             argv = executor.create(container, work, output, hooks, 20, agent='tool', profile=None,
                                    args=('-I', '/work/tool.py'))
+            limits = isolation.scratch_limits(work, output)
             with tempfile.TemporaryFile() as prompt, (root / 'stdout').open('wb') as stdout, (root / 'stderr').open('wb') as stderr:
                 prompt.write(canonical(sample) + b'\n')
                 prompt.seek(0)
                 with subprocess.Popen(argv, env=isolation.runtime_env(), stdin=prompt,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
                     try:
-                        code = isolation.wait_bounded(process, stdout, stderr, 24, scratch=(work, output))
+                        code = isolation.wait_bounded(process, stdout, stderr, 24, scratch=(work, output), limits=limits)
                     finally:
                         if process.poll() is None:
                             process.kill()

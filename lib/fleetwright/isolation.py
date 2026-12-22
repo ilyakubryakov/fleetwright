@@ -134,7 +134,7 @@ def remove(name, binary=None):
     call(binary or podman(), "rm", "--force", "--ignore", name)
 
 
-def check_scratch(*folders):
+def scratch_usage(*folders, limits=None):
     """Measure live scratch without following links changed by the worker."""
     entries = size = 0
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -156,8 +156,8 @@ def check_scratch(*folders):
                     except FileNotFoundError:
                         continue
                     size += max(info.st_blocks * 512, info.st_size)
-                    if entries > MAX_ENTRIES or size > MAX_RESULT:
-                        raise ValueError("isolated scratch exceeds the 256 MiB or 50,000-entry limit")
+                    if limits and (entries > limits[0] or size > limits[1]):
+                        raise ValueError(f"isolated scratch exceeds its {limits[1]}-byte or {limits[0]}-entry limit")
                     if stat.S_ISDIR(info.st_mode):
                         measure(child.name, fd, depth + 1)
         finally:
@@ -165,6 +165,14 @@ def check_scratch(*folders):
 
     for folder in folders:
         measure(folder)
+    return entries, size
+
+
+def scratch_limits(*folders):
+    entries, size = scratch_usage(*folders)
+    # Transfer measures file contents; scratch also counts disk blocks and
+    # directory entries. Leave working space for inputs near the transfer cap.
+    return max(MAX_ENTRIES, entries + 1024), max(MAX_RESULT, size + 16 * 1024 * 1024)
 
 
 def remove_scratch_folder(folder):
@@ -189,7 +197,7 @@ def clean_scratch(root):
         remove_scratch_folder(root / name)
 
 
-def wait_bounded(process, out, err, timeout, *, scratch=()):
+def wait_bounded(process, out, err, timeout, *, scratch=(), limits=None):
     deadline = time.monotonic() + timeout
     next_check = time.monotonic()
     counts = {}
@@ -201,7 +209,7 @@ def wait_bounded(process, out, err, timeout, *, scratch=()):
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(process.args, timeout)
             if scratch and time.monotonic() >= next_check:
-                check_scratch(*scratch)
+                scratch_usage(*scratch, limits=limits)
                 next_check = time.monotonic() + 0.5
             wait = min(remaining, max(0.0, next_check - time.monotonic())) if scratch else remaining
             for key, _ in streams.select(wait):
@@ -215,7 +223,7 @@ def wait_bounded(process, out, err, timeout, *, scratch=()):
                 key.data.write(data)
     while True:
         if scratch:
-            check_scratch(*scratch)
+            scratch_usage(*scratch, limits=limits)
         remaining = max(0.0, deadline - time.monotonic())
         try:
             code = process.wait(timeout=min(remaining, 0.5) if scratch else remaining)
@@ -224,7 +232,7 @@ def wait_bounded(process, out, err, timeout, *, scratch=()):
                 raise
         else:
             if scratch:
-                check_scratch(*scratch)
+                scratch_usage(*scratch, limits=limits)
             return code
 
 
