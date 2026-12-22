@@ -24,7 +24,8 @@ different directory and put `$HOME/tools/bin` on `PATH` or invoke it by
 its full path. Pass the same prefix to uninstall. The config example is
 copied only if no active config exists. Uninstall keeps config and state.
 
-`--doctor` prints the interpreter, checks FTS5, resolves the config and bin
+`--doctor` prints the interpreter, checks FTS5 and Python's curses support,
+resolves the config and bin
 paths, and reports which agent, Git, tmux, and scheduler commands are visible
 on `PATH`. It makes no writes. `--dry-run` previews the file and link changes
 and checks for collisions. If macOS or an older Linux distribution supplies

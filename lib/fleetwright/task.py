@@ -306,8 +306,12 @@ def start(args):
         raise ValueError("source repository is dirty; commit/stash or use --allow-dirty (HEAD only)")
     branch = line(repo, "symbolic-ref", "--short", "HEAD")
     base = line(repo, "rev-parse", "--verify", "HEAD")
+    if args.expect_branch is not None and branch != args.expect_branch:
+        raise ValueError("task checkout differs from the expected branch")
+    if args.expect_base is not None and base != args.expect_base:
+        raise ValueError("task checkout differs from the expected base commit")
     main_checkout = str(next(worktrees(repo))[0])
-    task_id = secrets.token_hex(6)
+    task_id = args.task_id if args.task_id is not None else secrets.token_hex(6)
     worktree = repo.with_name(f"{repo.name}-task-{task_id}")
     check_fixture(worktree, "--repo task worktree")
     ref = f"task/{task_id}"
@@ -396,6 +400,18 @@ def manage(args):
     if args.command == "show":
         print(json.dumps(load(root), indent=2))
         return 0
+    if args.command == "handoff":
+        record = load(root)
+        title = " ".join(str(record["title"]).split())
+        print(f"# {title}\n\n"
+              f"- Task `{args.id}`\n"
+              f"- State `{record['status']}`\n"
+              f"- Worker `{record['agent']}`\n"
+              f"- Permissions `{record.get('permissions') or 'native'}`\n"
+              f"- Result `{record.get('commit') or 'pending'}`\n\n"
+              "## Verified evidence\n\n"
+              "## Follow-up")
+        return 0
     with lock(root):
         record = load(root)
         worktree, repo = Path(record["worktree"]), Path(record["main_checkout"])
@@ -413,6 +429,8 @@ def manage(args):
                 raise ValueError("task has no available worktree or commit")
             return 0
         if args.command == "merge":
+            if args.expect_commit is not None and record["commit"] != args.expect_commit:
+                raise ValueError("task result differs from the expected commit")
             if record.get("permissions") == "plan":
                 raise ValueError("plan tasks provide findings and are not mergeable")
             if record["status"] != "succeeded":
@@ -498,17 +516,21 @@ def main():
     launch.add_argument("--permissions", choices=MODES, default="native", help="task permission preset")
     launch.add_argument("--title", metavar="T")
     launch.add_argument("--allow-dirty", action="store_true", help="start from HEAD without any dirty files")
+    launch.add_argument("--task-id", help="use a reserved task ID and refuse to replace an existing task")
+    launch.add_argument("--expect-branch", help="require this checked-out branch")
+    launch.add_argument("--expect-base", metavar="SHA", help="require this base commit")
     preview = commands.add_parser("permissions", help="show adapter permission presets")
-    preview.add_argument("--agent", choices=("codex", "claude", "agy"), required=True)
+    preview.add_argument("--agent", choices=("codex", "claude", "agy", "opencode"), required=True)
     preview.add_argument("--mode", choices=MODES)
     preview.add_argument("--session", action="store_true", help="show interactive presets")
     preview.add_argument("--json", action="store_true")
     commands.add_parser("list", help="list task records as JSON lines")
-    for name in ("show", "diff", "merge", "discard"):
+    for name in ("show", "handoff", "diff", "merge", "discard"):
         child = commands.add_parser(name)
         child.add_argument("id", metavar="ID")
         if name == "merge":
             child.add_argument("--no-ff", action="store_true")
+            child.add_argument("--expect-commit", metavar="SHA", help="merge only this recorded result")
         if name == "discard":
             child.add_argument("--yes", action="store_true")
             child.add_argument("--merged-only", action="store_true",

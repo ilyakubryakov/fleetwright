@@ -49,3 +49,49 @@ The shared launcher uses configured executable overrides for those IDs.
 `agent --which` reads that preference and `agent --set` writes it atomically.
 The configured `default_agent` supplies the initial choice before the shared
 file exists. Running tmux sessions stay available under their original names.
+
+## Use OpenCode models
+
+Install and configure OpenCode 1.x or 2.x. OpenCode owns its provider catalog,
+credentials, and permissions. Connect a provider from the native prompt or
+configure a local endpoint in `opencode.json(c)`.
+
+```sh
+agent opencode-model connect
+agent opencode-model list
+agent opencode-model set local/coder
+agent --once opencode
+agent --once opencode --model local/other-coder --new
+agent opencode-model reset
+```
+
+Run the commands from your project. `set` saves the ID listed in that project's
+catalog under the local XDG configuration directory. `--model` applies to one
+launch, while `--native-model` uses the project's OpenCode default for one
+launch. Different selected models have separate tmux sessions. The launcher
+checks a selected ID against the project catalog before opening the session.
+OpenCode 2.x launches an explicit model in `mini` mode. Confirm that your
+chosen provider can receive the project's data before opening work with it.
+
+## Set task permission defaults
+
+```sh
+agent-console permissions --session
+agent-console task-permission --project . --mode workspace
+agent-console show --json
+agent-console task-permission --project . --reset
+```
+
+An explicit task `--permissions` takes priority, followed by the target
+checkout's project override, the worker's machine default, the role profile,
+and the adapter default. Project overrides follow the canonical Git checkout
+or project root. With OpenCode as lead, use `--worker` to inspect or edit
+a supported delegated worker's preset. On the console Permissions page,
+`d`/`x` apply to the project and `D`/`X` apply to the machine.
+
+`confirm` asks the owner to approve according to the provider's interactive
+policy. `workspace` permits Codex to work unattended within its workspace
+sandbox with escalation and shell networking disabled. `native` uses the
+adapter's own permission settings. The console displays the actual flags for
+the selected adapter. A full-access agent requires a separately isolated
+execution environment with its own credentials and resource controls.

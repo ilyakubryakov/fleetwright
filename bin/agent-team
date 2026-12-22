@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Fleetwright entry point."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+try:
+    from fleetwright.config import prepare_owner_cli
+    prepare_owner_cli("task")
+    from fleetwright.files import initialize_cli
+    from fleetwright.team import main
+    initialize_cli()
+    sys.exit(main())
+except (OSError, ValueError) as error:
+    sys.exit(f"agent-team: {error}")

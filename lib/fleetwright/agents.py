@@ -150,7 +150,7 @@ def interactive_prompt(name, text):
     if name == 'agy':
         return ['--prompt-interactive', text]
     if name == 'opencode':
-        return ['--prompt', text]
+        return ['--prompt=' + text]
     return ['--', text]
 
 

@@ -2,18 +2,26 @@
 import argparse
 import hashlib
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
-from .agents import default_agent, extra_agent_mode, interactive_prompt, launcher_agents, set_default
+from . import opencode
+from .agents import (
+    default_agent,
+    extra_agent_mode,
+    interactive_prompt,
+    launcher_agents,
+    set_default,
+)
 from .config import agents, projects_root
 from .permissions import MODES, resolve
 
 TMUX = ['tmux', '-L', 'agents']
 FORWARD = ('PATH', 'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME',
+           'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR',
            'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK',
            'COLORTERM', 'TERM_PROGRAM', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'FLEETWRIGHT_CONFIG')
 
@@ -27,12 +35,18 @@ def in_agent_server():
     return result.returncode == 0 and result.stdout.strip() == current
 
 
-def session_base(name, folder, permissions='native'):
+def session_base(name, folder, permissions='native', *, model=None):
     identity = os.fsencode(folder)
     if permissions != 'native':
         name = f'{name}-{permissions}'
         identity += b'\0' + permissions.encode()
-    label = re.sub(r'[^A-Za-z0-9_-]', '_', f'{name}-{folder.name}')[:52]
+    if model is not None:
+        identity += b'\0' + model.encode()
+    label = f'{name}-{folder.name}'
+    if model is not None:
+        provider, _, variant = model.partition('/')
+        label = f'{name}-{folder.name[:14]}-{provider[:11]}-{variant}'
+    label = re.sub(r'[^A-Za-z0-9_-]', '_', label)[:52]
     return label + '-' + hashlib.sha256(identity).hexdigest()[:10]
 
 
@@ -47,13 +61,13 @@ def project_dir(folder):
         (path / name).is_file() for name in ('CLAUDE.md', 'AGENTS.md'))), folder)
 
 
-def run_in_tmux(name, command, folder, *, new=False, permissions='native'):
+def run_in_tmux(name, command, folder, *, new=False, permissions='native', model=None):
     executable = shutil.which(command[0])
     if not executable:
         raise ValueError(f'{command[0]} is not installed')
     command = [executable, *command[1:]]
     nested = in_agent_server()
-    base = session_base(name, folder, permissions)
+    base = session_base(name, folder, permissions, model=model)
     listing = subprocess.run([*TMUX, 'list-sessions', '-F', '#{session_name}'],
                              capture_output=True, text=True)
     existing = set(listing.stdout.splitlines())
@@ -61,6 +75,9 @@ def run_in_tmux(name, command, folder, *, new=False, permissions='native'):
                       key=lambda name: int(name.rsplit('-', 1)[-1]))
     session = base if base in existing or not numbered else numbered[0]
     if new or session not in existing:
+        if model is not None:
+            launcher = Path(__file__).resolve().parents[2] / 'bin/agent'
+            command = [sys.executable, str(launcher), '--launch-opencode-model', executable, model, *command[1:]]
         env, unset = [], []
         for key in FORWARD:
             if key in os.environ:
@@ -97,17 +114,24 @@ def run_in_tmux(name, command, folder, *, new=False, permissions='native'):
 
 def main():
     argv = sys.argv[1:]
+    if len(argv) >= 3 and argv[0] == '--launch-opencode-model':
+        return opencode.launch(argv[1], argv[2], argv[3:])
     if len(argv) >= 2 and argv[0] == '--interactive-tool' and argv[1] in {'agy', 'opencode'}:
         return int(extra_agent_mode(argv[1], argv[2:]) != 'interactive')
     if len(argv) >= 3 and argv[0] == '--tmux' and argv[1] in agents():
         return run_in_tmux(argv[1], argv[2:], Path.cwd(), new=True)
     known = launcher_agents()
+    if argv[:1] == ['opencode-model']:
+        return opencode.manage(argv[1:], known.get('opencode', 'opencode'), current_project())
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--inline', action='store_true', help='attach in the current terminal (default)')
     access = parser.add_mutually_exclusive_group()
     access.add_argument('--diagnostic', action='store_true', help='start a new diagnostic session')
     access.add_argument('--permissions', choices=MODES, help='choose a separate session permission preset')
     parser.add_argument('--prompt', help='seed a new session')
+    model_selection = parser.add_mutually_exclusive_group()
+    model_selection.add_argument('--model', help='select an OpenCode provider/model for this session')
+    model_selection.add_argument('--native-model', action='store_true', help='use the OpenCode default for this session')
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--set', choices=known, help='choose the default agent')
     selection.add_argument('--once', choices=known, help='choose the agent for this launch')
@@ -148,10 +172,22 @@ def main():
         }.get(chosen)
         if flags is None:
             raise ValueError('Choose Claude or Codex for diagnostics')
+    if (args.model is not None or args.native_model) and chosen != 'opencode':
+        raise ValueError('--model and --native-model require OpenCode')
+    folder = current_project()
+    model = None
+    if chosen == 'opencode' and not args.native_model:
+        model = args.model if args.model is not None else opencode.preferred_model(folder)
+        if model is not None:
+            opencode.model_id(model)
+    command = [known[chosen], *flags, *(interactive_prompt(chosen, args.prompt) if args.prompt else [])]
+    return run_in_tmux(chosen, command, folder, model=model,
+                       new=args.new or args.prompt is not None or args.diagnostic,
+                       permissions='diagnostic' if args.diagnostic else permissions)
+
+
+def current_project():
     folder = Path.cwd()
     if folder == Path.home() and projects_root().is_dir():
         folder = projects_root()
-    command = [known[chosen], *flags, *(interactive_prompt(chosen, args.prompt) if args.prompt else [])]
-    return run_in_tmux(chosen, command, project_dir(folder),
-                       new=args.new or args.prompt is not None or args.diagnostic,
-                       permissions='diagnostic' if args.diagnostic else permissions)
+    return project_dir(folder)

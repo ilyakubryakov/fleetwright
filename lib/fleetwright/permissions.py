@@ -76,6 +76,10 @@ PRESETS = {
 
 def resolve(agent, mode, *, task):
     if mode == "native":
+        if agent == "opencode":
+            if task:
+                raise ValueError("OpenCode requires an interactive session")
+            return Preset((), "OpenCode's configured permissions", task=False)
         return Preset((), "Existing launcher or task adapter defaults", task_flags=NATIVE_TASK_FLAGS.get(agent))
     preset = PRESETS.get(agent, {}).get(mode)
     if preset is None:

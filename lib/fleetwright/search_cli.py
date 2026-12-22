@@ -1,13 +1,15 @@
 """Find Markdown sections and other configured documents on this machine."""
 import argparse
-from contextlib import closing
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from contextlib import closing
+from datetime import date
+from pathlib import Path
 
 from . import search as ss
+from .decisions import archive
 from .files import write_json
 from .hooks import command_argv
 
@@ -103,6 +105,13 @@ def main(argv=None):
     query.add_argument('-n', type=int, default=10)
     status = sub.add_parser('status')
     status.add_argument('--json', action='store_true')
+    decisions = sub.add_parser('decisions', help='browse effective and superseded decisions in the indexed vault')
+    decisions.add_argument('--at', type=date.fromisoformat, default=date.today(), metavar='YYYY-MM-DD')
+    decisions.add_argument('--scope')
+    decisions.add_argument('--history', action='store_true')
+    decisions.add_argument('--vault', type=Path, help='vault root when reading a companion search index')
+    decisions.add_argument('--index-dir', type=Path, help='read index.sqlite from another local index directory')
+    decisions.add_argument('--json', action='store_true')
     op = sub.add_parser('open', help='open a result from the last saved query')
     op.add_argument('number', type=int)
     rofi_parser = sub.add_parser('rofi', help='use local search as a rofi script mode')
@@ -152,6 +161,15 @@ def main(argv=None):
                 heading = f" > {item['heading']}" if item['heading'] else ''
                 print(f"{item['rank']:>2}. {where}:{item['line']}{heading}  [{item['score']:.2f}]")
                 print(f"    {item['snippet']}")
+    elif args.command == 'decisions':
+        at = args.at.isoformat()
+        results = archive(at, history=args.history, scope=args.scope, vault=args.vault, index_dir=args.index_dir)
+        if args.json:
+            print(json.dumps({'at': at, 'results': results}, ensure_ascii=False))
+        else:
+            for item in results:
+                status = 'active' if item['active'] else item['status']
+                print(f"{item['effective']}  {status:<10}  {item['title']}  {item['path']}")
     elif args.command == 'open':
         try:
             paths = json.loads(LAST.read_text())

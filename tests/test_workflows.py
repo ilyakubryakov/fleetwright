@@ -29,13 +29,43 @@ class TemporaryHome(unittest.TestCase):
         self.env = {**os.environ, 'HOME': str(self.root), 'XDG_CONFIG_HOME': str(self.root / 'xdg'),
                     'FLEETWRIGHT_CONFIG': str(self.config), 'XDG_STATE_HOME': str(self.root / 'state')}
 
-    def cli(self, name, *args, data=None, env=None, executable=None):
+    def cli(self, name, *args, data=None, env=None, executable=None, cwd=None):
         cmd = [sys.executable, str(executable or ROOT / 'bin' / name), *map(str, args)]
         options = {'input': data} if data is not None else {'stdin': subprocess.DEVNULL}
-        return subprocess.run(cmd, **options, capture_output=True, text=True, timeout=30, env=env or self.env)
+        return subprocess.run(cmd, **options, capture_output=True, text=True, timeout=30, env=env or self.env, cwd=cwd)
 
 
 class SearchCLI(TemporaryHome):
+    def test_decision_archive_resolves_replacements_as_of_a_date(self):
+        vault = self.root / 'Vault' / 'Decisions'
+        vault.mkdir(parents=True)
+        old = vault / 'Old routing.md'
+        old.write_text('---\ncreated: 2026-01-03\ntags:\n  - type/decision\nstatus: superseded\n'
+                       'scope: routing\n---\n# Old routing\n\nChoose the first route.\n')
+        replacement = vault / 'New routing.md'
+        replacement.write_text('---\ncreated: 2026-02-01\neffective: 2026-02-05\ntags: [type/decision]\n'
+                               'status: accepted\nscope: routing\nsupersedes:\n  - "[[Decisions/Old routing]]"\n'
+                               'confirmed_by: "[[Release review]]"\n---\n# New routing\n\nChoose the second route.\n')
+        (vault / 'Unapproved.md').write_text('---\ncreated: 2026-01-03\ntags: [type/decision]\nstatus: draft\n---\n# Draft\n')
+        indexed = self.cli('fleet-search', 'index')
+        self.assertEqual(indexed.returncode, 0, indexed.stderr)
+
+        def results(*args):
+            reply = self.cli('fleet-search', 'decisions', '--json', *args)
+            self.assertEqual(reply.returncode, 0, reply.stderr)
+            return json.loads(reply.stdout)['results']
+
+        earlier = results('--at', '2026-02-04', '--scope', 'routing')
+        self.assertEqual([row['title'] for row in earlier], ['Old routing'])
+        later = results('--at', '2026-02-05')
+        self.assertEqual([row['title'] for row in later], ['New routing'])
+        self.assertEqual(later[0]['confirmed_by'], '[[Release review]]')
+        history = results('--at', '2026-02-05', '--history')
+        self.assertEqual(history[1]['superseded_by'], ['Decisions/New routing'])
+        self.assertFalse(history[1]['active'])
+        replacement.write_text(replacement.read_text() + '\nChanged since the last index.\n')
+        self.assertEqual(results('--at', '2026-02-05'), [])
+
     def test_no_save_preserves_previous_query_and_filters_sources(self):
         vault, docs = self.root / 'Vault', self.root / 'docs'
         for root, name in ((vault, 'Map'), (docs, 'Guide')):
@@ -177,8 +207,9 @@ class StateAndDocs(TemporaryHome):
         self.assertEqual(set(profile['filesystem'].values()), {'deny'})
         self.assertIn('pattern=["agent-plan", ["approve", "run"]], decision="forbidden"', doc)
         self.assertFalse((ROOT / 'TODO.md').exists())
-        self.assertIn('Not yet verified: launchd activation on a real Mac, live tmux reattachment',
-                      (ROOT / 'docs/install.md').read_text())
+        installation = (ROOT / 'docs/install.md').read_text()
+        self.assertIn('checks generated launchd plists', installation)
+        self.assertIn('signed-in macOS desktop session requires a', installation)
 
     def test_readme_labels_original_measurements_as_setup_specific(self):
         setup = (ROOT / 'README.md').read_text().split('## Results from the original setup\n')[1].split('## Tools')[0]
@@ -837,6 +868,17 @@ class InstallAndGate(TemporaryHome):
 
 
 class LauncherAndBudget(TemporaryHome):
+    def test_generic_console_uses_the_same_preference_as_agent(self):
+        self.config.write_text('[agents]\ncodex = "/bin/sh"\nopencode = "/bin/sh"\n')
+        self.assertIsNone(json.loads(self.cli('agent-console', 'show', '--json').stdout)['lead'])
+        chosen = self.cli('agent-console', 'set', 'opencode')
+        self.assertEqual(chosen.returncode, 0, chosen.stderr)
+        self.assertEqual(self.cli('agent', '--which').stdout.strip(), 'opencode')
+        status = json.loads(self.cli('agent-console', 'show', '--json').stdout)
+        self.assertEqual(status['lead'], 'opencode')
+        preview = self.cli('agent-console', 'permissions', '--session', '--json')
+        self.assertEqual([mode['name'] for mode in json.loads(preview.stdout)['permissions']], ['native'])
+
     def test_budget_output_does_not_promote_a_workflow(self):
         normal = self.cli('agent-budget', '--cached')
         short = self.cli('agent-budget', '--cached', '--short')
@@ -905,6 +947,64 @@ class LauncherAndBudget(TemporaryHome):
         self.assertEqual(result, 0)
         self.assertIn('switch-client', run.call_args.args[0])
         self.assertEqual(run.call_args.args[0][-1], '=' + planned + '-2')
+
+    def test_opencode_uses_project_selection_and_version_specific_launch(self):
+        fake = self.root / 'opencode'
+        fake.write_text(f'#!{sys.executable}\nimport json, os, sys\n'
+                        'if sys.argv[1:] == ["models"]:\n'
+                        ' print("fixture/coder:7b\\nfixture/alternate\\nnot a model")\n'
+                        'elif sys.argv[1:] == ["--version"]:\n print(os.environ["FIXTURE_VERSION"])\n'
+                        'else:\n with open(os.environ["FIXTURE_LOG"], "w") as stream: json.dump(sys.argv, stream)\n')
+        fake.chmod(0o700)
+        self.config.write_text(f'[agents]\nopencode = {json.dumps(str(fake))}\n')
+        tmux = self.root / 'tmux'
+        tmux.write_text(f'#!{sys.executable}\nimport json, os, subprocess, sys\n'
+                        'if "list-sessions" in sys.argv and os.environ.get("FIXTURE_SESSION"):\n'
+                        ' print(os.environ["FIXTURE_SESSION"])\n'
+                        'if "--launch-opencode-model" in sys.argv:\n'
+                        ' start = sys.argv.index("--launch-opencode-model") - 2\n'
+                        ' sys.exit(subprocess.run(sys.argv[start:], cwd=sys.argv[sys.argv.index("-c")+1]).returncode)\n'
+                        'if "new-session" in sys.argv:\n'
+                        ' with open(os.environ["FIXTURE_LOG"], "w") as stream: json.dump(sys.argv, stream)\n')
+        tmux.chmod(0o700)
+        log = self.root / 'actions.json'
+        env = {**self.env, 'PATH': str(self.root) + os.pathsep + os.environ['PATH'], 'FIXTURE_LOG': str(log),
+               'TMUX': ''}
+        project, other = self.root / 'Project', self.root / 'Other'
+        project.mkdir()
+        other.mkdir()
+        (project / '.git').touch()
+        nested = project / 'nested'
+        nested.mkdir()
+        selection = ('opencode-model',)
+        result = self.cli('agent', *selection, 'list', cwd=project, env=env)
+        self.assertEqual(result.stdout.splitlines(), ['fixture/alternate', 'fixture/coder:7b'])
+        result = self.cli('agent', *selection, 'set', 'fixture/coder:7b', cwd=nested, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.cli('agent', *selection, 'show', cwd=project, env=env).stdout.strip(), 'fixture/coder:7b')
+        self.assertEqual(self.cli('agent', *selection, 'show', cwd=other, env=env).stdout.strip(), '')
+        for version, prefix in [('1.11.0', []), ('opencode v2.5.1', ['mini'])]:
+            result = self.cli('agent', '--once', 'opencode', '--prompt=fixture', cwd=project,
+                              env={**env, 'FIXTURE_VERSION': version})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(log.read_text()),
+                             [str(fake), *prefix, '--model', 'fixture/coder:7b', '--prompt=fixture'])
+        self.assertNotEqual(launcher.session_base('opencode', project, model='fixture/coder:7b'),
+                            launcher.session_base('opencode', project, model='fixture/alternate'))
+        log.unlink()
+        existing = launcher.session_base('opencode', project, model='fixture/coder:7b')
+        reattached = self.cli('agent', '--once', 'opencode', cwd=project, env={**env, 'FIXTURE_SESSION': existing})
+        self.assertEqual(reattached.returncode, 0, reattached.stderr)
+        self.assertFalse(log.exists())
+        result = self.cli('agent', '--once', 'opencode', '--model', 'other/absent', cwd=project, env=env)
+        self.assertIn('absent from the OpenCode catalog', result.stderr)
+        self.assertFalse(log.exists())
+        result = self.cli('agent', '--once', 'opencode', '--native-model', cwd=project, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(log.read_text())[-1], str(fake))
+        result = self.cli('agent', *selection, 'reset', cwd=project, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.cli('agent', *selection, 'show', cwd=nested, env=env).stdout.strip(), '')
 
     def test_codex_quota_rpc_uses_local_cli_fixture(self):
         fake = self.root / 'fake-codex'

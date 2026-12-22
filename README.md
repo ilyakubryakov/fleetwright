@@ -1,10 +1,10 @@
 # Fleetwright
 
-A local harness for people who work with more than one coding agent. Let Claude
-Code and Codex implement and review each other's work, look up the same
-decisions, and keep their tool histories in one ledger. Use Gemini,
-Antigravity, OpenCode or a local model where it fits. There is no orchestrator
-service or hosted memory to maintain.
+A local workspace for Claude Code, Codex, Antigravity and OpenCode. Switch the
+development lead, track worktree tasks and reviews, look up the decisions that
+govern a project, and inspect provider usage from one terminal. OpenCode opens
+models from configured local endpoints and cloud providers. State lives in Git,
+Markdown and SQLite on the machine.
 
 ![Fleetwright architecture. The owner gives scoped work to peer agents. They write durable decisions to a Markdown vault, read focused search results, and consult a ledger built from local transcripts.](docs/diagrams/architecture.svg)
 
@@ -21,16 +21,26 @@ service or hosted memory to maintain.
 
 ## Quickstart
 
-Install Python 3.11+ with SQLite FTS5, tmux, and at least one coding-agent CLI.
+Install Python 3.11+ with SQLite FTS5 and curses, Git, tmux, and at least one
+coding-agent CLI.
 On macOS, one option is `brew install python tmux`. On Linux, use the Python
 and tmux packages for your distribution. Keep the checkout where you want it
 to live, then run:
 
 ```sh
+./install.sh --doctor
 ./install.sh --dry-run
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
+agent-console
+```
 
+Run the console from a project terminal. `?` lists shortcuts. Use
+`./install.sh --no-schedule` for a manual setup. Linux uses systemd timers when
+available and macOS uses LaunchAgents. Follow the [installation guide](docs/install.md)
+for alternate prefixes, dependency checks and uninstall.
+
+```sh
 # Optional. Start with a new vault or set vault_path to your existing notes.
 # Existing files are left in place.
 mkdir -p "$HOME/Vault"
@@ -51,6 +61,27 @@ agent the shared workflow. [Installation](docs/install.md) explains schedules
 and prefixes. [Configuration](docs/configuration.md) covers paths, optional
 embeddings and budget adapters.
 
+## Terminal console
+
+![Fleetwright terminal console showing available OpenCode models for a project.](docs/images/console-opencode.png)
+
+| Page | Workflow |
+| --- | --- |
+| Roles, Permissions, Sessions | Change the lead used by new launches, inspect provider flags, set machine or project presets, and attach to tmux sessions. |
+| Tasks, Reviews, Owner | Delegate from a brief, inspect diffs, request an independent review, draft a handoff, and answer or approve through the configured owner channel. |
+| Knowledge, System | Search a local index, inspect decisions as of a date, and see installation, budget and ledger status. |
+| OpenCode | Connect a provider through OpenCode, choose a project model or open a one-off session. |
+| Team | Assign workers and reviewers, start or link tasks, and merge reviewed commits in dependency order. |
+| Tools | Draft a skill or CLI, select a reviewed Git revision for the project, roll back and run the built-in installation report. |
+
+![Fleetwright terminal console showing the project tool catalog and a pinned tool version.](docs/images/console-tools.png)
+
+Set OpenCode as lead in the Roles page or run `agent-console set opencode`.
+OpenCode interactive sessions use their native permissions. For unattended
+worktree tasks from that lead, explicitly choose an eligible supported worker.
+See [OpenCode sessions](docs/sessions.md), [team workflow](docs/delegation.md),
+[decision archive](docs/memory.md) and [tool catalog](docs/tool-catalog.md).
+
 ## Results from the original setup
 
 These are observations from the setup Fleetwright was extracted from, not
@@ -67,6 +98,7 @@ benchmarks or savings to expect on another installation.
 | Tool | What it does | Guide |
 | --- | --- | --- |
 | `agent` | Starts and reattaches to a project in tmux | [Sessions](docs/sessions.md) |
+| `agent-console` | Opens the shared terminal console and manages roles and permissions | [Terminal console](#terminal-console) |
 | `fleet-search` | Indexes and ranks note sections locally | [Search and context](docs/search.md) |
 | `agent-ledger` | Imports transcripts and groups token usage | [Ledger](docs/ledger.md) |
 | `agent-budget` | Reports available subscription data and local model IDs | [Budgets and tiers](docs/budgets.md) |
@@ -75,6 +107,8 @@ benchmarks or savings to expect on another installation.
 | `agent-plan` | Records local command review and runs approved plans. Not a security boundary. | [Plans and evals](docs/plans-and-evals.md) |
 | `agent-ask` | Routes a decision to the owner and returns the answer to the asking session | [Owner decisions and delegation](docs/delegation.md) |
 | `agent-task` | Runs a scoped brief in a worktree and preserves the result for review | [Owner decisions and delegation](docs/delegation.md) |
+| `agent-team` | Records dependencies, durable task launches and review of exact commits | [Team workflow](docs/delegation.md) |
+| `agent-tool` | Drafts and selects versioned project tools and reports installation status | [Tool catalog](docs/tool-catalog.md) |
 | `agent-evals` | Runs reference scenarios and judges attempted actions | [Plans and evals](docs/plans-and-evals.md) |
 | `agent-smoke` | Runs a short scenario set after agent CLI version changes | [Plans and evals](docs/plans-and-evals.md) |
 | `agent-review` | Runs one scoped cross-review cycle | [Peer agents](docs/peer-agents.md) |

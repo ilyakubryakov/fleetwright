@@ -7,6 +7,12 @@ with BM25. An optional Ollama or OpenAI-compatible endpoint embeds chunks and
 queries. Cosine similarity ranks the vectors. Reciprocal rank fusion combines
 the two lists by adding `1 / (60 + rank)` for each list that contains a chunk.
 
+This ships with an embedded vector store in the same SQLite database. Start
+with this configuration when the vault fits comfortably on one machine. A
+separate vector service is worth evaluating when a measured corpus exceeds
+local query latency or memory targets, or when several machines need one
+shared index. The Markdown vault remains the source of truth in either case.
+
 ```mermaid
 flowchart LR
     F[Local Markdown and documents] -->|split by heading, retain line or page| C[Chunks]

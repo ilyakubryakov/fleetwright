@@ -40,6 +40,14 @@ def ft_available():
     return True
 
 
+def curses_available():
+    try:
+        import curses
+    except ImportError:
+        return False
+    return callable(curses.wrapper)
+
+
 def quote_systemd(value):
     return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('\n', '\\n') + '"'
 
@@ -150,6 +158,7 @@ def doctor(args):
     print(f'Python: {sys.version.split()[0]} ({sys.executable})')
     fts = ft_available()
     print(f'SQLite FTS5: {sqlite3.sqlite_version}' if fts else 'SQLite FTS5: missing')
+    print('Python curses: available' if curses_available() else 'Python curses: missing (terminal console)')
     print(f'Configuration: {config_path()}')
     print(f'Executables: {args.prefix / "bin"}')
     print(f'User scheduler: {scheduler_name()}' if scheduler_available() else 'User scheduler: unavailable; run jobs manually')

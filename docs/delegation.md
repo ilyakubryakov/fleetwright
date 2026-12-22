@@ -188,3 +188,49 @@ data the child can reach, including history, environment, tool settings,
 connectors, and mounts outside its worktree. Use a sanitized brief or checkout
 where needed. Do not pass an unrestricted parent directory or put secrets in
 a brief, even if its pathname is allowed.
+
+## Coordinate a team
+
+`agent-team` keeps a local board for the Git repository. The board belongs to
+the canonical main checkout, so linked worktrees in that repository see the
+same cards. Each card records a target branch, a worker, an independent
+reviewer, dependencies, and an append-only history of task attempts and
+handoffs. The lead can restart and resume from `agent-team list` or
+`agent-team show CARD --json`.
+
+```sh
+agent-team add --title 'Implement the new formatter' --worker codex --reviewer claude
+agent-team add --title 'Document the formatter' --worker claude --reviewer codex --depends-on CARD
+agent-team list
+agent-team start CARD --eligible codex --brief /path/to/brief.md
+agent-team note CARD --author codex --text 'Ready for review. The test suite passed.'
+agent-review --repo . --commit SHA --reviewer claude 'Check behavior and test coverage.'
+agent-team review CARD --reviewer claude --commit SHA --verdict approve
+agent-team merge CARD --yes
+agent-team cleanup CARD --yes
+```
+
+Replace `CARD` and `SHA` with the card ID and full result commit. A card can
+start when its dependencies are satisfied and it has no active result.
+Dependencies must target the same branch and be
+reviewed, merged, and present in the new task's base. `start` requires
+explicit worker eligibility and invokes the native `agent-task` policy and
+worktree runner. It reserves a task ID and checks the target branch and base
+before launching. Repeating `start` resumes the reservation or returns the
+current attempt. Use `--retry` for a new attempt after a failed or
+changes-requested result, or to choose a new base after an interrupted start.
+Use `agent-team bind CARD TASK` to link an existing task instead. A card keeps
+previous attempts and reviews, and records the active attempt's status.
+
+The board checks the task branch before accepting a review and before a
+merge. It uses `agent-task` for the merge and cleanup, including the native
+clean checkout and exact commit checks. `cleanup` removes only a clean,
+merged worktree and preserves the task logs and card. A previously approved result
+is invalidated if the task branch points at a different commit.
+
+The reviewer name is an attribution recorded by the lead. Run the actual
+review independently and confirm its result before recording a verdict. The
+board starts models only through an explicit `start` and leaves owner
+approvals to `agent-ask`. Direct `agent-task merge` is available for
+the standalone workflow. For team work, use `agent-team merge` to require
+the recorded review.
