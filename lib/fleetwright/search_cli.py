@@ -2,13 +2,14 @@
 import argparse
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from contextlib import closing
 from datetime import date
 from pathlib import Path
 
-from . import context_pack
+from . import code_graph, context_pack
 from . import search as ss
 from .decisions import archive
 from .files import write_json
@@ -124,6 +125,16 @@ def main(argv=None):
     context.add_argument('-n', type=int, default=8, help='maximum excerpt count')
     context.add_argument('--max-bytes', type=int, default=context_pack.DEFAULT_BYTES, help='maximum UTF-8 output size')
     context.add_argument('--json', action='store_true')
+    context.add_argument('--code-repo', type=Path, help='include code from this Git checkout')
+    context.add_argument('--code-revision', help='use this full commit SHA instead of requiring a clean current checkout')
+    context.add_argument('--code-only', action='store_true', help='omit document and decision results')
+    context.add_argument('--code-mode', choices=('graph', 'lexical'), default='graph',
+                         help='query the code graph or use Git keyword search for comparison')
+    graph = sub.add_parser('graph', help='build a local Python code graph')
+    graph_sub = graph.add_subparsers(dest='graph_command', required=True)
+    graph_index = graph_sub.add_parser('index', help='index ordinary Python files from an immutable Git commit')
+    graph_index.add_argument('--repo', type=Path, default=Path.cwd())
+    graph_index.add_argument('--revision', help='full Git commit SHA (default: HEAD)')
     op = sub.add_parser('open', help='open a result from the last saved query')
     op.add_argument('number', type=int)
     rofi_parser = sub.add_parser('rofi', help='use local search as a rofi script mode')
@@ -180,8 +191,15 @@ def main(argv=None):
         sources = set(args.source.split(',')) if args.source is not None else None
         pack = context_pack.build(' '.join(args.text), args.provider, args.at.isoformat(), scope=args.scope,
                                   sources=sources, limit=args.n, max_bytes=args.max_bytes, structured=args.json,
-                                  index_dir=args.index_dir)
+                                  index_dir=args.index_dir, code_repo=args.code_repo, code_revision=args.code_revision,
+                                  code_only=args.code_only, code_mode=args.code_mode)
         print(context_pack.render(pack, structured=args.json), end='')
+    elif args.command == 'graph':
+        try:
+            stats = code_graph.build(args.repo, args.revision)
+        except (sqlite3.DatabaseError, subprocess.SubprocessError) as error:
+            raise ValueError('could not finish the local code graph index') from error
+        print(json.dumps(stats))
     elif args.command == 'decisions':
         at = args.at.isoformat()
         results = archive(at, history=args.history, scope=args.scope, vault=args.vault, index_dir=args.index_dir)

@@ -24,8 +24,10 @@ TASK_ID = re.compile(r"[0-9a-f]{12}")
 DEFAULT_TIMEOUT = 3600
 
 
-def git(repo, *args, check=True, isolated=False):
+def git(repo, *args, check=True, isolated=False, local_only=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    if local_only:
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
     argv = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
             "-c", "submodule.recurse=false", "-C", str(repo)]
     if isolated:

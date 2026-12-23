@@ -5,13 +5,13 @@ import os
 from contextlib import closing
 from pathlib import Path
 
-from . import search
+from . import code_graph, search
 from .config import config_path, settings
 from .decisions import has_decision_tag, parse_header, read_archive
 from .task_policy import Policy
 
-DESTINATIONS = ('claude', 'codex', 'agy', 'local')
-SECRET_CLASSES = {'secret', 'secrets', 'credential', 'credentials'}
+DESTINATIONS = code_graph.DESTINATIONS
+SECRET_CLASSES = code_graph.SECRET_CLASSES
 DEFAULT_BYTES = 8000
 MAX_BYTES = 32000
 MAX_ITEMS = 30
@@ -98,12 +98,15 @@ def render(pack, *, structured=False):
     if structured:
         return json.dumps(pack, ensure_ascii=False, separators=(',', ':')) + '\n'
     lines = [f"# Context for {pack['provider']} on {pack['at']}"]
+    if pack.get('code_notice'):
+        lines += ['', pack['code_notice']]
     if not pack['items']:
         lines += ['', 'No matching excerpts admitted by the current policy.']
     for item in pack['items']:
         heading = f" · {item['heading']}" if item['heading'] else ''
         effective = f" (effective {item['effective']})" if 'effective' in item else ''
-        lines += ['', f"## {item['source']}/{item['path']}:{item['line']}{heading}{effective}", '',
+        revision = f"@{item['revision']}" if 'revision' in item else ''
+        lines += ['', f"## {item['source']}{revision}/{item['path']}:{item['line']}{heading}{effective}", '',
                   *(f'> {line}' for line in item['excerpt'].splitlines())]
     return '\n'.join(lines) + '\n'
 
@@ -147,13 +150,17 @@ def check_fixture(configured, index_dir):
 
 
 def build(text, provider, at, *, scope=None, sources=None, limit=8, max_bytes=DEFAULT_BYTES,
-          structured=False, index_dir=None):
+          structured=False, index_dir=None, code_repo=None, code_revision=None, code_only=False, code_mode='graph'):
     if provider not in DESTINATIONS:
         raise ValueError('choose an explicit context provider: ' + ', '.join(DESTINATIONS))
     if not 1 <= limit <= MAX_ITEMS:
         raise ValueError(f'context item limit must be between 1 and {MAX_ITEMS}')
     if not 256 <= max_bytes <= MAX_BYTES:
         raise ValueError(f'context byte limit must be between 256 and {MAX_BYTES}')
+    if (code_revision is not None or code_only or code_mode != 'graph') and code_repo is None:
+        raise ValueError('code options require --code-repo')
+    if code_repo is not None and (not text.strip() or scope or (code_only and sources is not None)):
+        raise ValueError('code context requires search terms and cannot select a decision scope or code-only note sources')
     policy = Policy(settings(), provider)
     if not policy.configured or not any(provider in allow and label.casefold() not in SECRET_CLASSES
                                        for label, allow in policy.providers.items()):
@@ -163,6 +170,19 @@ def build(text, provider, at, *, scope=None, sources=None, limit=8, max_bytes=DE
         raise ValueError('choose configured context sources: ' + ', '.join(sorted(configured)))
     check_fixture(configured, index_dir)
     pack = {'provider': provider, 'at': at, 'items': []}
+    if code_repo is not None:
+        code_limit = limit if code_only else max(1, limit // 2)
+        try:
+            items, notice = code_graph.lookup(code_repo, text, policy, revision=code_revision, mode=code_mode,
+                                             limit=code_limit)
+        except code_graph.Unavailable as error:
+            items, notice = [], str(error)
+        if notice:
+            pack['code_notice'] = notice
+        for item in items:
+            append_bounded(pack, item, max_bytes, structured)
+        if code_only or len(pack['items']) >= limit:
+            return pack
     try:
         with closing(search.connect_readonly(state=index_dir, immutable=True)) as db:
             before = db.stamp() if isinstance(db, search.ImmutableIndex) else None

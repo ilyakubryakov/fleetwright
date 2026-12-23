@@ -23,12 +23,12 @@ HINTS = (
     "Enter open  n new  w worker  d/x project preset  D/X machine preset",
     "Enter attach",
     "Enter details  d diff  n new task  h handoff  m merge  x clean up",
-    "Enter diff  v review",
+    "Enter diff  v review  g code context  G index result",
     "Enter details  b answer  a approve  e run",
-    "/ search  a as of date  h history  b context pack  o open source",
+    "/ search  a as of date  h history  b context pack  g code context  G index code  o open source",
     "Enter details",
     "l load  / filter  Enter save  n open  c connect  x reset",
-    "n card  s/S start/retry  N start+notify  b bind  e review  v verdict  p note  m merge  x clean  l limits  ! ask owner",
+    "n card  s/S start/retry  N start+notify  b bind  e review  v verdict  g/G base context/index  p note  m merge  x clean  l limits  ! ask owner",
     "n draft  g/G build/retry  f check  v release  a activate  x rollback  p report",
 )
 ENTER = ("\n", "\r", curses.KEY_ENTER)
@@ -134,15 +134,18 @@ class Console:
             dict.fromkeys(ENTER, self.attach_session),
             {**dict.fromkeys(ENTER, self.show_task), "d": self.diff, "n": self.start_task,
              "m": self.merge, "x": self.cleanup, "h": self.task_handoff},
-            {**dict.fromkeys(ENTER, self.diff), "v": self.start_review},
+            {**dict.fromkeys(ENTER, self.diff), "v": self.start_review,
+             "g": self.review_code_context, "G": self.index_review_code},
             {**dict.fromkeys(ENTER, self.show_owner), "a": self.approve, "e": self.execute, "b": self.answer},
             {**dict.fromkeys(ENTER, self.show_result), "/": self.search, "o": self.open_source,
-             "a": self.open_archive, "h": self.toggle_history, "b": self.context_pack},
+             "a": self.open_archive, "h": self.toggle_history, "b": self.context_pack,
+             "g": self.code_context, "G": self.index_code},
             {**dict.fromkeys(ENTER, self.show_system)},
             {**dict.fromkeys(ENTER, self.save_model), "l": self.load_models, "/": self.filter_models,
              "n": self.launch_model, "c": self.connect_provider, "x": self.reset_model},
             {**dict.fromkeys(ENTER, self.show_team), "n": self.add_team, "b": self.bind_team, "v": self.review_team,
              "p": self.note_team, "s": self.start_team, "S": self.retry_team, "e": self.request_team_review,
+             "g": self.team_code_context, "G": self.index_team_code,
              "m": self.merge_team, "x": self.cleanup_team, "l": self.edit_team_limits, "!": self.escalate_team,
              "N": self.start_team_with_notification},
             {**dict.fromkeys(ENTER, self.show_tool), "n": self.draft_tool, "a": self.activate_tool,
@@ -332,6 +335,49 @@ class Console:
         query = [] if self.archive_date or not self.query else ["--", " " + self.query]
         output = run_command([self.tool_path("fleet-search"), "context", "--provider", provider, *flags, *query], timeout=25)
         self.document(f"Context for {provider}", output)
+
+    def code_context(self, repo=None, revision=None):
+        symbol = self.prompt("Code symbol or qualified name")
+        if not symbol:
+            return
+        if revision is None:
+            revision = self.prompt("Git commit (full SHA, or leave empty for a clean checkout)")
+            if revision is None:
+                return
+        provider = self.prompt("Context destination (codex, claude, agy, local)")
+        if provider not in (*PEERS, "local"):
+            return
+        flags = ["--code-revision", revision] if revision else []
+        output = run_command([self.tool_path("fleet-search"), "context", "--provider", provider,
+                              "--code-only", "--code-repo", str(repo or Path.cwd()), *flags, "--", " " + symbol],
+                             timeout=30)
+        self.document(f"Code context for {provider}", output)
+
+    def index_code(self, repo=None, revision=None):
+        flags = ["--revision", revision] if revision else []
+        stats = json_command([self.tool_path("fleet-search"), "graph", "index", "--repo",
+                              str(repo or Path.cwd()), *flags], dict, timeout=90)
+        self.status = f"Indexed {stats['symbols']} symbols at {stats['revision'][:12]}"
+
+    def row_revision(self, field):
+        revision = self.row.value.get(field) if self.row else None
+        if not COMMIT.fullmatch(revision or ""):
+            raise ValueError("select a task with a recorded Git commit")
+        return revision
+
+    def review_code_context(self):
+        revision = self.row_revision("commit")
+        self.code_context(self.row.value["repo"], revision)
+
+    def index_review_code(self):
+        revision = self.row_revision("commit")
+        self.index_code(self.row.value["repo"], revision)
+
+    def team_code_context(self):
+        self.code_context(revision=self.row_revision("base"))
+
+    def index_team_code(self):
+        self.index_code(revision=self.row_revision("base"))
 
     def edit_routing(self, *, project=True):
         field = self.prompt("Routing setting (profile, reserve, reviewer, timeout, clear, reset)")

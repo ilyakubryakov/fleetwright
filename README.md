@@ -69,7 +69,7 @@ embeddings and budget adapters.
 | --- | --- |
 | Roles, Permissions, Sessions | Change the lead, set machine and project routes, choose eligible reserves and inspect the actual permission preset. |
 | Tasks, Reviews, Owner | Delegate from a brief, inspect diffs, request an independent review, draft a handoff, and answer or approve through the configured owner channel. |
-| Knowledge, System | Search a local index, inspect decisions as of a date, and build a bounded context pack for a specific provider. |
+| Knowledge, System | Search a local index, inspect decisions as of a date, and build a bounded context pack for a specific provider. Optionally add Python code navigation from an exact Git commit. |
 | OpenCode | Connect a provider through OpenCode, choose a project model or open a one-off session. |
 | Team | Assign workers and reviewers, set parallel and worker-time limits, and merge reviewed results in dependency order. |
 | Tools | Draft a skill or CLI, commission a worker, check a pinned revision, release an approved version and roll back. |

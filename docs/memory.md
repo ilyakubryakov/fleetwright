@@ -96,3 +96,42 @@ configured root and include the line number. The byte limit applies to the
 entire UTF-8 output, including source locations and JSON syntax if selected.
 The command builds locally from the keyword index and writes to stdout.
 Review the pack before passing it on, and keep it with the requested provider.
+
+## Code context from a Git revision
+
+The optional code graph indexes committed Python definitions and statically
+recognizable calls in local SQLite. The indexer uses Git and the Python
+standard library. Run it explicitly for a project.
+
+```sh
+fleet-search graph index --repo .
+fleet-search context --provider codex --code-repo . -- 'package.module.symbol'
+fleet-search context --provider codex --code-repo . --code-only -- 'package.module.symbol'
+```
+
+Use the [account's data admission rules](delegation.md#provider-admission)
+to allow the project for the chosen provider. The graph cache is local
+Fleetwright state. It contains paths,
+symbols, call estimates and line ranges. The graph does not store source
+bodies. Both ends of a call must pass the destination policy before the lookup
+can traverse it. Returned excerpts come from Git and carry the full SHA,
+repository-relative path and starting line. The Markdown and code results
+share the same `-n` and `--max-bytes` limits.
+
+`graph index` reads `HEAD` by default, ignoring local edits. It can index a
+specific commit with `--revision FULL_SHA`. A context query without
+`--code-revision` requires a clean checkout. If its commit has no usable graph,
+the query uses Git keyword search. When the checkout is dirty, the pack keeps
+its ordinary knowledge results and shows a notice.
+For a task brief or review, pass `--code-revision FULL_SHA` to read the
+recorded base or result commit directly, independently of local edits.
+`--code-mode lexical` selects the same Git keyword search for comparison.
+
+The Knowledge page uses `G` to index the current commit and `g` to preview a
+code context pack. These keys use the recorded base on Team and the recorded
+result on Reviews. Previews stay in the terminal until the operator uses them
+in a brief. Each graph lookup returns up to four short excerpts and follows
+at most two call links. Computed calls and test candidates are static
+estimates. Dynamic dispatch, symlinks, submodules, credential-filtered files
+and files outside the Python corpus can leave gaps. The index command reports
+coverage for candidate Python files.

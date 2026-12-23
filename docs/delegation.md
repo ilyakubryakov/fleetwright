@@ -274,6 +274,11 @@ precedence. The worker's CLI checks that the named profile is available when
 it starts. A team start can use `--permissions isolated`
 where the assigned worker has a configured isolated executor.
 
+To gather code context for a worker or reviewer, use the recorded base or
+result commit. The Team and Reviews pages can index that commit with `G`
+and preview an admitted pack with `g`. The same workflow is available in
+the CLI. See [Code context from a Git revision](memory.md#code-context-from-a-git-revision).
+
 `escalate` submits an explicit question for a blocked, failed, or unresolved
 card. `--notify` authorizes delivery through the existing configured
 `agent-ask` channel. The native question remains in the owner queue when
