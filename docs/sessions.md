@@ -1,18 +1,27 @@
 # Persistent project sessions
 
+[Fleetwright](../README.md) / [Documentation](README.md) / Daily work
+
 `agent` starts the configured CLI in the named tmux server `agents`. The
 session key combines the agent ID with the canonical project path so
 different checkouts with the same folder name do not collide. Detaching
 closes the client connection, not the agent process.
 
 ```mermaid
-flowchart LR
+flowchart TD
     T[Terminal client] -->|find project and agent| A[agent launcher]
     A -->|existing session key| R[Reattach or switch client]
     A -->|new key or explicit new| N[Create detached session]
     N -->|start configured CLI in project| S[tmux server]
     R -->|connect current terminal| S
     T -.->|detach leaves process running| S
+    classDef default fill:#272629,color:#F5EFE1,stroke:#95897C,stroke-width:1.5px
+    classDef input fill:#171719,color:#F5EFE1,stroke:#95897C,stroke-dasharray:4 3
+    classDef action fill:#FF9953,color:#171719,stroke:#A64C16,stroke-width:2px
+    classDef result fill:#F5EFE1,color:#171719,stroke:#95897C,stroke-width:2px
+    class T input
+    class A action
+    class S result
 ```
 
 ```sh
@@ -118,3 +127,7 @@ worker must be explicitly eligible for the job. The console confirms the
 resolved recipient and the CLI can pin it with `--expect-worker` to catch a
 change before dispatch. Role routing selects a worker before execution;
 the normal destination-specific data policy still applies to that worker.
+
+---
+
+[Previous: FAQ](faq.md) · [All guides](README.md) · [Next: Shared memory](memory.md)

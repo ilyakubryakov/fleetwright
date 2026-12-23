@@ -1,5 +1,7 @@
 # Shared memory in Markdown
 
+[Fleetwright](../README.md) / [Documentation](README.md) / Daily work
+
 The vault is a shared directory of ordinary Markdown. Obsidian is optional.
 Project maps say what is true now and point to weekly history files named
 `Project - History YYYY-Www.md`. This keeps the map small when the project
@@ -16,6 +18,13 @@ flowchart TD
     M -->|links to guidance| R
     H -->|search returns a section| N[New session]
     D -->|constrains future work| N
+    classDef default fill:#272629,color:#F5EFE1,stroke:#95897C,stroke-width:1.5px
+    classDef input fill:#171719,color:#F5EFE1,stroke:#95897C,stroke-dasharray:4 3
+    classDef action fill:#FF9953,color:#171719,stroke:#A64C16,stroke-width:2px
+    classDef result fill:#F5EFE1,color:#171719,stroke:#95897C,stroke-width:2px
+    class W,O input
+    class M action
+    class N result
 ```
 
 At the start of a task, search the vault and read the map plus matching
@@ -29,6 +38,8 @@ Copy [the starter vault](../templates/vault/) into a new directory and set
 `vault_path`. Its frontmatter uses `created`, `updated`, `tags`, `status`, and
 `related`. Use the actual ISO week-year for history names. Do not copy
 transcripts, credentials or other sensitive material into shared notes.
+
+[Decisions](#decision-archive) · [Provider context](#assemble-context-for-a-provider) · [Git revisions](#code-context-from-a-git-revision)
 
 ## Decision archive
 
@@ -135,3 +146,7 @@ at most two call links. Computed calls and test candidates are static
 estimates. Dynamic dispatch, symlinks, submodules, credential-filtered files
 and files outside the Python corpus can leave gaps. The index command reports
 coverage for candidate Python files.
+
+---
+
+[Previous: Sessions](sessions.md) · [All guides](README.md) · [Next: Search](search.md)

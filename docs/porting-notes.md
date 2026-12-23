@@ -1,5 +1,7 @@
 # Porting notes
 
+[Fleetwright](../README.md) / [Documentation](README.md) / Maintenance
+
 Fleetwright extracts the local tooling without requiring its original
 desktop, notification, quota, or project conventions.
 
@@ -14,3 +16,7 @@ desktop, notification, quota, or project conventions.
 | Review | Codex remains the default reviewer. Claude is also available for reviewing a bounded diff. No operating-system-specific agent binary paths. |
 | Schedules | Hourly ledger/search jobs use a user timer or LaunchAgent. Model-backed gated tasks are documentation and example only. |
 | Crash helper | The optional machine-specific crash collection command is not shipped. |
+
+---
+
+[Previous: Scheduled tasks](gated-scheduling.md) · [All guides](README.md)

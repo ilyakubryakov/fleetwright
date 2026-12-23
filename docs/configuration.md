@@ -1,5 +1,7 @@
 # Configuration
 
+[Fleetwright](../README.md) / [Documentation](README.md) / Setup
+
 Fleetwright uses one optional TOML file at
 `${XDG_CONFIG_HOME:-$HOME/.config}/fleetwright/config.toml`, on Linux and
 macOS. `FLEETWRIGHT_CONFIG` overrides that location. Paths expand `~`;
@@ -27,6 +29,8 @@ file to a trusted config kept elsewhere.
 | `ledger` | Optional [summary compatibility](ledger.md) settings. |
 | `install` | Optional aliases, tool selection and scheduler controls. See [install](install.md). |
 
+## Launcher and transcript sources
+
 `agents` replaces the launcher's default list if provided. Claude and Codex
 have special prompt and diagnostic adapters. Generic IDs get a positional
 prompt. A disabled launcher choice does not prevent explicit peer/eval
@@ -38,6 +42,8 @@ directories under their respective homes. Fleetwright respects
 `AGENT_LEDGER_CLAUDE` and `AGENT_LEDGER_CODEX` glob overrides and
 `AGENT_LEDGER_DB` for migration or tests.
 
+## Provider credentials and embeddings
+
 Do not store keys in the TOML. Embedding and model endpoint settings can
 name an environment variable that contains a bearer token. Local model
 probes can also reference a private key file. Scheduled jobs
@@ -48,3 +54,7 @@ With an endpoint set, embedding defaults to Ollama,
 `qwen3-embedding:0.6b`, and 512 dimensions. For `api = "openai"`, the
 default model is `text-embedding-3-small`. Set the model and dimensions to
 values accepted by your local backend.
+
+---
+
+[Previous: Installation](install.md) · [All guides](README.md) · [Next: macOS](macos.md)

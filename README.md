@@ -1,14 +1,25 @@
-# Fleetwright
+<a id="top"></a>
 
-A local workspace for Claude Code, Codex, Antigravity and OpenCode. Switch the
-development lead, track worktree tasks and reviews, look up the decisions that
-govern a project, and inspect provider usage from one terminal. OpenCode opens
-models from configured local endpoints and cloud providers. State lives in Git,
-Markdown and SQLite on the machine.
+<h1 align="center"><img src="docs/assets/masthead.svg" width="1080" alt="Fleetwright"></h1>
 
-![Fleetwright architecture. The owner gives scoped work to peer agents. They write durable decisions to a Markdown vault, read focused search results, and consult a ledger built from local transcripts.](docs/diagrams/architecture.svg)
+<p align="center">Run coding agents from one terminal. Keep project decisions, reviews and usage records on your machine.</p>
 
-## Why it is convenient
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#terminal-console">Console</a> ·
+  <a href="docs/README.md">Guides</a> ·
+  <a href="#tools">Commands</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+![Fleetwright console with OpenCode models for a project](docs/images/console-opencode.png)
+
+Choose a lead from Claude Code, Codex, Antigravity and OpenCode. Work in a
+separate Git worktree, ask another agent to review the diff and keep the result
+with the project. Fleetwright stores state locally in Git, Markdown and SQLite.
+OpenCode can use configured local or cloud providers.
+
+## How a session works
 
 - Start a fresh session without starting from scratch. Search for a heading,
   read the relevant lines, then continue from the last recorded decision.
@@ -19,13 +30,33 @@ Markdown and SQLite on the machine.
 - Detach from an agent and come back from another terminal. Its workspace and
   process stay on a dedicated tmux server for the current machine boot.
 
+### On the workstation
+
+[OniNix 0.5.1](https://github.com/ilyakubryakov/omnissiah-desktop/releases/tag/v0.5.1)
+ships an [earlier revision](https://github.com/ilyakubryakov/fleetwright/tree/b863b007ade050e105265dc0e8d2a626d8d678c0)
+when `oninix.agents.enable` is on. You can run `agent` and `fleet-search` in a
+project terminal. That revision predates `agent-console`.
+
+On Linux and macOS, [ForgeBraid 1.1](https://github.com/ilyakubryakov/forgebraid#optional-fleetwright-integration)
+can open a session or search project decisions from the **Agents** tab.
+If it cannot find a compatible checkout, choose **Install Fleetwright** there.
+That copy stays in the app's data folder. For the latest terminal commands
+on your own `PATH`, follow the standalone setup below.
+
 ## Quickstart
 
 Install Python 3.11+ with SQLite FTS5 and curses, Git, tmux, and at least one
 coding-agent CLI.
 On macOS, one option is `brew install python tmux`. On Linux, use the Python
-and tmux packages for your distribution. Keep the checkout where you want it
-to live, then run:
+and tmux packages for your distribution. For a standalone installation, clone into a permanent location.
+The installer links commands back to this checkout.
+
+```sh
+git clone https://github.com/ilyakubryakov/fleetwright.git
+cd fleetwright
+```
+
+Check dependencies and preview changes before installing:
 
 ```sh
 ./install.sh --doctor
@@ -61,9 +92,15 @@ agent the shared workflow. [Installation](docs/install.md) explains schedules
 and prefixes. [Configuration](docs/configuration.md) covers paths, optional
 embeddings and budget adapters.
 
-## Terminal console
+## How the workspace fits together
 
-![Fleetwright terminal console showing available OpenCode models for a project.](docs/images/console-opencode.png)
+![The owner assigns work to an author and an independent reviewer. Their local tools read decisions, search sections and record usage.](docs/diagrams/architecture.svg)
+
+A project map records the latest decision. Search returns the matching section
+for the next session. The ledger records usage separately from your notes.
+See [shared memory](docs/memory.md) and [peer review](docs/peer-agents.md).
+
+## Terminal console
 
 | Page | Workflow |
 | --- | --- |
@@ -93,11 +130,13 @@ These are captures of the actual console with disposable projects. The macOS
 check ran LaunchAgents in a user session. Debian Live ran both user timers.
 Alpine Live used the installer's manual scheduling path.
 
-| macOS arm64 | Debian 13.8 Live | Alpine 3.23.4 Live |
-| --- | --- | --- |
-| [![macOS installation diagnostics](docs/images/console-macos-doctor.png)](docs/images/console-macos-doctor.png) | [![Debian Live installation diagnostics](docs/images/console-debian-vm.png)](docs/images/console-debian-vm.png) | [![Alpine Live installation diagnostics](docs/images/console-alpine-vm.png)](docs/images/console-alpine-vm.png) |
+Open a full-size capture to inspect the diagnostic output.
 
-[tmux sessions captured on macOS](docs/images/console-macos-sessions.png)
+| Platform | Installation path | Evidence |
+| --- | --- | --- |
+| macOS arm64 | LaunchAgents | [Diagnostics](docs/images/console-macos-doctor.png) · [Sessions](docs/images/console-macos-sessions.png) |
+| Debian 13.8 Live | systemd user timers | [Diagnostics](docs/images/console-debian-vm.png) |
+| Alpine 3.23.4 Live | Manual scheduling | [Diagnostics](docs/images/console-alpine-vm.png) |
 
 ## Results from the original setup
 
@@ -136,3 +175,7 @@ For platform and migration details, see [macOS](docs/macos.md),
 [FAQ](docs/faq.md), and [porting notes](docs/porting-notes.md).
 
 MIT licensed. The test suite is offline and requires no agent account.
+
+---
+
+[Back to top](#top) · [Documentation](docs/README.md) · [OniNix](https://github.com/ilyakubryakov/omnissiah-desktop) · [ForgeBraid](https://github.com/ilyakubryakov/forgebraid)

@@ -1,5 +1,7 @@
 # Contributing
 
+[Fleetwright](README.md) / [Documentation](docs/README.md) / Development
+
 Keep tools portable across macOS and Linux, favor Python's standard library,
 and include an offline regression test for behavior changes. Run
 `python3 -m unittest discover tests` before submitting a change.

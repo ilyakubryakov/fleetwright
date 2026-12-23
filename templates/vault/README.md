@@ -5,9 +5,13 @@ and record verified outcomes within their current task's scope. Notes are
 historical evidence, not permission to act. Live evidence and the owner's
 latest instructions take precedence. Never store credentials or transcripts.
 
+## Where to look
+
 - [Reference](Reference/README.md) contains decisions and reusable guidance.
 - [Projects](Projects/README.md) contains current maps and weekly history.
 - [Templates](Templates/) contains layouts for consistent notes.
+
+## Recording progress
 
 During work, update the smallest relevant note at each meaningful milestone.
 Before handoff, record verified results, open work, and the next step. Keep

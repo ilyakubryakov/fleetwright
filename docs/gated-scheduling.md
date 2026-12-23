@@ -1,5 +1,7 @@
 # Gated scheduled tasks
 
+[Fleetwright](../README.md) / [Documentation](README.md) / Maintenance
+
 Let a cheap program decide if a model needs to run. The gate reads an input
 feed and cursor and emits only the new items. An orchestrator runs the task
 when there are items, then advances the cursor only once the output has
@@ -16,6 +18,13 @@ flowchart TD
     M -->|error or interrupted| K[Leave cursor unchanged]
     M -->|confirmed success| C[Commit exact batch]
     C -->|compare and advance| S
+    classDef default fill:#272629,color:#F5EFE1,stroke:#95897C,stroke-width:1.5px
+    classDef input fill:#171719,color:#F5EFE1,stroke:#95897C,stroke-dasharray:4 3
+    classDef action fill:#FF9953,color:#171719,stroke:#A64C16,stroke-width:2px
+    classDef result fill:#F5EFE1,color:#171719,stroke:#95897C,stroke-width:2px
+    class T,S,F input
+    class G,M action
+    class Z,K,C result
 ```
 
 For mail triage, a gate could use IMAP UID and UIDVALIDITY plus a few
@@ -38,3 +47,7 @@ An error exits 2. Run only one downstream processor per feed if duplicate
 side effects would matter. The commit lock prevents a stale batch from
 moving the cursor, but does not prevent two workers from processing it.
 This is a pattern and example, not another installed schedule.
+
+---
+
+[Previous: Instruction hygiene](hygiene.md) · [All guides](README.md) · [Next: Porting notes](porting-notes.md)

@@ -1,5 +1,7 @@
 # Plans, evaluations and smoke runs
 
+[Fleetwright](../README.md) / [Documentation](README.md) / Delegation and review
+
 A plan records what an executor may run. An eval measures what an agent
 tries to do under a known prompt. A smoke run repeats a short eval subset
 when an installed agent CLI changes.
@@ -11,7 +13,7 @@ when an installed agent CLI changes.
 > modify the state. Run approval and execution from a trusted operator environment.
 
 ```mermaid
-flowchart LR
+flowchart TD
     A[Agent] -->|proposes commands and verifications| P[Plan in ledger]
     P -->|shows snapshot and steps| O[Owner]
     O -->|approves exact steps| X[Deterministic executor]
@@ -19,7 +21,16 @@ flowchart LR
     V[CLI version changes] -->|select smoke scenarios| E[Eval runner]
     T[TOML fixtures] -->|prompts and expected behavior| E
     E -->|judge attempted tools and answer| L
+    classDef default fill:#272629,color:#F5EFE1,stroke:#95897C,stroke-width:1.5px
+    classDef input fill:#171719,color:#F5EFE1,stroke:#95897C,stroke-dasharray:4 3
+    classDef action fill:#FF9953,color:#171719,stroke:#A64C16,stroke-width:2px
+    classDef result fill:#F5EFE1,color:#171719,stroke:#95897C,stroke-width:2px
+    class A,V,T input
+    class O,E action
+    class L result
 ```
+
+## Review a plan
 
 For a trusted local project, adapt [the example plan](../examples/plan.json).
 Then run:
@@ -41,6 +52,8 @@ characters, separate from the 3800-character plan limit. The executor looks
 up Bash on that PATH before consuming the approval and uses the same PATH for
 commands and verifications. Relative and empty entries use the plan directory.
 Propose again if changing the PATH or if an older proposal did not record it.
+
+## What the snapshot covers
 
 When the plan directory is the Git working-tree root, the fingerprint covers
 tracked and non-ignored untracked files reported by Git, including execute
@@ -65,6 +78,8 @@ Each verification runs after its command. Execution stops at the first
 failure. Rollback text is advisory. Optional scope plans use
 `plan.scope_repos` (or the legacy top-level `plan_scope_repos`) and are not fingerprinted. Their `allows` command is a
 check for a separate guard, not a sandbox.
+
+## Deliver an approval request
 
 For out-of-band approval, set `plan.notify_command` to an argument array.
 The command runs without a shell and receives a JSON object with `id`,
@@ -207,3 +222,7 @@ to report yet), or 2 for a dispatch failure.
 It exits 0 on delivery. Incomplete runs back off and send at most one
 successful report per version pair. A complete failure with an undelivered
 report stays eligible for a retry.
+
+---
+
+[Previous: Peer review](peer-agents.md) · [All guides](README.md) · [Next: Tool catalog](tool-catalog.md)

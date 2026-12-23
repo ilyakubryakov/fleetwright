@@ -1,5 +1,7 @@
 # Instruction hygiene
 
+[Fleetwright](../README.md) / [Documentation](README.md) / Maintenance
+
 The mechanical checker scans instruction pairs, skills and agent definitions.
 It checks optional typography rules, missing files and unequal headings, then shows differing
 line counts for human review. The drift scanner checks outdated assertions,
@@ -7,14 +9,23 @@ missing referenced paths, long memory indexes and failing evals. It records
 findings in the ledger so a weekly report need not repeat the same issue.
 
 ```mermaid
-flowchart LR
+flowchart TD
     P[Project root] -->|find instruction-bearing projects| C[Docs checker]
     C -->|style, heading parity and info| D[Drift scan]
     P -->|compare relative paths and dated claims| D
     E[(Latest eval results)] -->|check failures| D
     D -->|deduplicate findings| L[(Ledger)]
     L -->|open issues| O[Owner or maintainer]
+    classDef default fill:#272629,color:#F5EFE1,stroke:#95897C,stroke-width:1.5px
+    classDef input fill:#171719,color:#F5EFE1,stroke:#95897C,stroke-dasharray:4 3
+    classDef action fill:#FF9953,color:#171719,stroke:#A64C16,stroke-width:2px
+    classDef result fill:#F5EFE1,color:#171719,stroke:#95897C,stroke-width:2px
+    class P,E input
+    class D action
+    class O result
 ```
+
+## Check the project
 
 ```sh
 agent-docs-check .
@@ -28,6 +39,8 @@ Discovery checks projects directly under the root and one grouping level
 below it. Global files get style checks, but different tools' global profiles
 are not mechanically paired. A human or peer still needs to check whether the
 wording in a pair has the same meaning.
+
+## Configure typography
 
 Typography checks are off by default. List the characters to flag in
 `hygiene.forbidden_chars`. To let `--fix-style` replace a character, map it
@@ -53,6 +66,8 @@ replacement moves to the end of the preceding line, or is omitted after a
 blank line, heading, or fence. The first line and code use direct substitution.
 `agent-drift` uses the same policy.
 
+## Track drift
+
 The `[drift]` table can add literal directory prefixes to inline-path
 references with `extra_path_roots` and literal phrases before stale dates
 with `extra_date_markers`. Defaults recognize common project directories
@@ -68,3 +83,7 @@ Changing either identity setting can make old findings appear new.
 report labels via `drift.messages.heading` (which accepts `{date:%Y-%m-%d}`),
 `drift.messages.denied` and `drift.messages.plans`. This does not change
 the payload or the ledger keys.
+
+---
+
+[Previous: Tool catalog](tool-catalog.md) · [All guides](README.md) · [Next: Scheduled tasks](gated-scheduling.md)

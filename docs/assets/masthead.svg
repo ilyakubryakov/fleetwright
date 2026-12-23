@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="246" viewBox="0 0 1080 246" role="img" aria-labelledby="name description">
+<title id="name">Fleetwright</title>
+<desc id="description">An open terminal with an archive of project notes.</desc>
+<defs>
+  <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" fill="none" stroke="#48403c" stroke-width="1"/></pattern>
+  <pattern id="lines" width="4" height="5" patternUnits="userSpaceOnUse"><path d="M0 0H4" stroke="#171719" stroke-width="1.5"/></pattern>
+  <linearGradient id="fade"><stop stop-color="#171719"/><stop offset="1" stop-color="#171719" stop-opacity="0"/></linearGradient>
+  <linearGradient id="sunset" x2="0" y2="1"><stop stop-color="#ffbf70"/><stop offset="1" stop-color="#f16b31"/></linearGradient>
+</defs>
+<rect width="1080" height="246" rx="14" fill="#171719"/>
+<path d="M530 0H1066Q1080 0 1080 14V232Q1080 246 1066 246H530Z" fill="url(#grid)"/>
+<rect x="530" width="200" height="246" fill="url(#fade)"/>
+<g stroke-linecap="round" stroke-linejoin="round">
+<path d="M60 66h35" fill="none" stroke="#ff9953" stroke-width="4" />
+<text x="114" y="73" font-family="JetBrains Mono,DejaVu Sans Mono,monospace" font-size="21" font-weight="bold" letter-spacing="2" fill="#ff9953">AGENTS   /   TERMINAL</text>
+<text x="53" y="179" fill="#f5efe1" font-family="DejaVu Sans,Arial,sans-serif" font-size="84" font-weight="bold" letter-spacing="-4">Fleetwright</text>
+<g transform="translate(831 123)">
+<circle cx="0" cy="0" r="95" fill="none" stroke="#5a493e" stroke-width="1"/>
+<circle cx="0" cy="0" r="136" fill="none" stroke="#5a493e" stroke-width="1"/>
+<circle cx="0" cy="0" r="188" fill="none" stroke="#5a493e" stroke-width="1"/>
+<path d="M-213 0H213 M0 -120V120" fill="none" stroke="#796454" stroke-width="1" stroke-dasharray="3 7"/>
+<path d="M-186 -79h10m-5 -5v10" fill="none" stroke="#ff9953" stroke-width="1.8" />
+<path d="M176 79h10m-5 -5v10" fill="none" stroke="#ff9953" stroke-width="1.8" />
+<path d="M176 -79h10m-5 -5v10" fill="none" stroke="#ff9953" stroke-width="1.8" />
+<path d="M-186 79h10m-5 -5v10" fill="none" stroke="#ff9953" stroke-width="1.8" />
+<rect x="-71" y="-98" width="222" height="141" rx="9" fill="#171719" stroke="#887d72" stroke-width="2.5"/>
+<path d="M-70 -74h220" fill="none" stroke="#887d72" stroke-width="1.6" />
+<circle cx="-56" cy="-86" r="2.6" fill="#887d72" stroke="none" stroke-width="2"/>
+<circle cx="-45" cy="-86" r="2.6" fill="#887d72" stroke="none" stroke-width="2"/>
+<circle cx="-34" cy="-86" r="2.6" fill="#887d72" stroke="none" stroke-width="2"/>
+<rect x="-98" y="-74" width="222" height="141" rx="9" fill="#171719" stroke="#ff9953" stroke-width="2.5"/>
+<path d="M-97 -50h220" fill="none" stroke="#ff9953" stroke-width="1.6" />
+<circle cx="-83" cy="-62" r="2.6" fill="#ff9953" stroke="none" stroke-width="2"/>
+<circle cx="-72" cy="-62" r="2.6" fill="#ff9953" stroke="none" stroke-width="2"/>
+<circle cx="-61" cy="-62" r="2.6" fill="#ff9953" stroke="none" stroke-width="2"/>
+<rect x="-125" y="-50" width="222" height="141" rx="9" fill="#171719" stroke="#f5efe1" stroke-width="2.5"/>
+<path d="M-124 -26h220" fill="none" stroke="#f5efe1" stroke-width="1.6" />
+<circle cx="-110" cy="-38" r="2.6" fill="#f5efe1" stroke="none" stroke-width="2"/>
+<circle cx="-99" cy="-38" r="2.6" fill="#f5efe1" stroke="none" stroke-width="2"/>
+<circle cx="-88" cy="-38" r="2.6" fill="#f5efe1" stroke="none" stroke-width="2"/>
+<path d="M-93 2L-68 23 -93 44M-51 44H-23" fill="none" stroke="#ff9953" stroke-width="7" />
+<path d="M-94 65H-5M9 65H30M45 65H65" fill="none" stroke="#887d72" stroke-width="3" />
+<path d="M14 5H65M14 20H39M14 35H52" fill="none" stroke="#f5efe1" stroke-width="3" />
+</g>
+</g>
+</svg>

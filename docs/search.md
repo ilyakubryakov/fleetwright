@@ -1,5 +1,7 @@
 # Search and context economy
 
+[Fleetwright](../README.md) / [Documentation](README.md) / Daily work
+
 `fleet-search index` walks Markdown notes, project instruction files and
 READMEs, and named extra roots. It packs sections into small chunks, preserving
 the heading path and line number. SQLite FTS5 ranks exact words and prefixes
@@ -14,7 +16,7 @@ local query latency or memory targets, or when several machines need one
 shared index. The Markdown vault remains the source of truth in either case.
 
 ```mermaid
-flowchart LR
+flowchart TD
     F[Local Markdown and documents] -->|split by heading, retain line or page| C[Chunks]
     C -->|words| FTS[(SQLite FTS5)]
     C -->|optional embedding| V[(SQLite vectors)]
@@ -23,7 +25,16 @@ flowchart LR
     FTS -->|lexical rank| R[Rank fusion]
     V -->|semantic rank if available| R
     R -->|best section per file| A[Agent reads path and line]
+    classDef default fill:#272629,color:#F5EFE1,stroke:#95897C,stroke-width:1.5px
+    classDef input fill:#171719,color:#F5EFE1,stroke:#95897C,stroke-dasharray:4 3
+    classDef action fill:#FF9953,color:#171719,stroke:#A64C16,stroke-width:2px
+    classDef result fill:#F5EFE1,color:#171719,stroke:#95897C,stroke-width:2px
+    class F,Q input
+    class R action
+    class A result
 ```
+
+## Find a section
 
 ```sh
 fleet-search index
@@ -44,6 +55,9 @@ sessions. This is a local observation, not a projected savings rate.
 indexing, it may see the previous checkpoint and refuses a detected race.
 It does not replace the results used by `open`. If no embedding endpoint is
 configured or accessible, the search remains useful with keywords alone.
+
+## Refresh the index
+
 Use `index --full` to rebuild and `index --force` to bypass Ollama's loaded-model
 check. PDF extraction requires optional `pdftotext`. If it is unavailable,
 indexing reports that PDF updates are deferred and keeps existing chunks for
@@ -53,6 +67,8 @@ the tool is available.
 Search filters catch some common credential patterns, not every secret. Only
 index material safe for local storage and safe to send to your configured
 embedding endpoint. Use `search_excludes` for directories such as private notes.
+
+## Search settings
 
 Optional `[search]` settings:
 
@@ -85,3 +101,7 @@ Optional `[search]` settings:
 Under `[embedding]`, `query_timeout_saved_seconds` sets the timeout for
 interactive and saved queries (15 seconds by default). `unload_after_index`
 opts in to asking Ollama to unload the model when vector indexing finishes.
+
+---
+
+[Previous: Shared memory](memory.md) · [All guides](README.md) · [Next: Usage ledger](ledger.md)

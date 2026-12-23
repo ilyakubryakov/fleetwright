@@ -1,5 +1,7 @@
 # Templates
 
+[Fleetwright](../README.md) / [Documentation](../docs/README.md) / Setup
+
 Adapt `CLAUDE.md` and `AGENTS.md` together. Replace their two placeholders
 before copying them into the respective agent homes. Merge with existing
 rules instead of overwriting them. Copy the subagent definitions into

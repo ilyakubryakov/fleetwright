@@ -1,5 +1,9 @@
 # Owner decisions and delegation
 
+[Fleetwright](../README.md) / [Documentation](README.md) / Delegation and review
+
+[Ask the owner](#ask-the-owner) · [Delegate a brief](#delegate-a-brief) · [Coordinate a team](#coordinate-a-team) · [Isolated execution](#isolated-task-execution)
+
 ## Ask the owner
 
 Use one question when an actual decision blocks progress. Give short options
@@ -370,3 +374,7 @@ task lock stays with the host coordinator and never enters a guest process.
 New Git-ignored outputs are listed in the task record and left in the scratch
 workspace for cleanup. A returned addition that collides with an existing
 path outside the read projection fails the import before writing the patch.
+
+---
+
+[Previous: Provider budgets](budgets.md) · [All guides](README.md) · [Next: Peer review](peer-agents.md)

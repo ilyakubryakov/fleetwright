@@ -1,12 +1,14 @@
 # Peer agents and cross-audits
 
+[Fleetwright](../README.md) / [Documentation](README.md) / Delegation and review
+
 Claude Code and Codex are colleagues. Whoever starts a change owns the evidence
 for it, while the other can question assumptions and review independently.
 `CLAUDE.md` and `AGENTS.md` carry the same substantive rules, naming different
 hooks or paths only where necessary.
 
 ```mermaid
-flowchart LR
+flowchart TD
     O[Owner] -->|sets scope| A[Author agent]
     A -->|passes diff and rationale| B[Peer reviewer]
     B -->|file and line findings| A
@@ -15,6 +17,13 @@ flowchart LR
     O -->|records binding choice| D[Decision note]
     D -->|applies to both agents| A
     D -->|applies to both agents| B
+    classDef default fill:#272629,color:#F5EFE1,stroke:#95897C,stroke-width:1.5px
+    classDef input fill:#171719,color:#F5EFE1,stroke:#95897C,stroke-dasharray:4 3
+    classDef action fill:#FF9953,color:#171719,stroke:#A64C16,stroke-width:2px
+    classDef result fill:#F5EFE1,color:#171719,stroke:#95897C,stroke-width:2px
+    class O input
+    class B action
+    class R,D result
 ```
 
 A fresh review catches problems the author is primed to overlook. For
@@ -36,3 +45,7 @@ reviewer; the Antigravity (`agy`) adapter sends the same snapshot into an empty 
 isolated `HOME`, sandbox enabled, and a deny-all `PreToolUse` hook. Choose only material the provider may see. Exit codes are 0 for no findings, 1 for
 findings, and 2 for runner trouble. Fix confirmed findings and run tests before each new review.
 Stop after three cycles and report anything still open.
+
+---
+
+[Previous: Delegation](delegation.md) · [All guides](README.md) · [Next: Plans and evaluations](plans-and-evals.md)

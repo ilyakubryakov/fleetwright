@@ -1,5 +1,7 @@
 # Project tool catalog
 
+[Fleetwright](../README.md) / [Documentation](README.md) / Delegation and review
+
 `agent-tool` keeps project tool descriptions under `.fleetwright/tools/` and
 active selections in local Fleetwright state. Run it from a Git checkout or
 use `agent-tool --repo PATH`. Linked worktrees share the selection history for
@@ -109,3 +111,7 @@ entrypoint = "/usr/local/bin/python3"
 The check invokes the committed tool in a disposable, offline container and
 compares its output with the expected value on the host. Selection does not
 run the selected tool or install it into the agent's tool configuration.
+
+---
+
+[Previous: Plans and evaluations](plans-and-evals.md) · [All guides](README.md) · [Next: Instruction hygiene](hygiene.md)
