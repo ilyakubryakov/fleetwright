@@ -32,7 +32,7 @@ OpenCode can use configured local or cloud providers.
 
 ### On the workstation
 
-[OniNix 0.5.1](https://github.com/ilyakubryakov/omnissiah-desktop/releases/tag/v0.5.1)
+<img src="docs/assets/oninix-relay.svg" width="22" height="22" alt=""> [OniNix 0.5.1](https://github.com/ilyakubryakov/oninix/releases/tag/v0.5.1)
 ships an [earlier revision](https://github.com/ilyakubryakov/fleetwright/tree/b863b007ade050e105265dc0e8d2a626d8d678c0)
 when `oninix.agents.enable` is on. You can run `agent` and `fleet-search` in a
 project terminal. That revision predates `agent-console`.
@@ -178,4 +178,4 @@ MIT licensed. The test suite is offline and requires no agent account.
 
 ---
 
-[Back to top](#top) · [Documentation](docs/README.md) · [OniNix](https://github.com/ilyakubryakov/omnissiah-desktop) · [ForgeBraid](https://github.com/ilyakubryakov/forgebraid)
+[Back to top](#top) · [Documentation](docs/README.md) · [OniNix](https://github.com/ilyakubryakov/oninix) · [ForgeBraid](https://github.com/ilyakubryakov/forgebraid)

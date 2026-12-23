@@ -44,4 +44,4 @@ For a first session, start with the [quickstart](../README.md#quickstart). The [
 
 ---
 
-[Overview](../README.md) · [OniNix](https://github.com/ilyakubryakov/omnissiah-desktop) · [ForgeBraid](https://github.com/ilyakubryakov/forgebraid)
+[Overview](../README.md) · [OniNix](https://github.com/ilyakubryakov/oninix) · [ForgeBraid](https://github.com/ilyakubryakov/forgebraid)
